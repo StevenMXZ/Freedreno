@@ -12,6 +12,7 @@
 
 #include <pthread.h>
 #include <X11/Xatom.h>
+#include <X11/Xlib-xcb.h>
 
 #include "glxclient.h"
 #include "glapi.h"
@@ -201,71 +202,81 @@ MakeContextCurrent(Display * dpy, GLXDrawable draw,
 static void
 publish_driver_properties(Display *dpy, GLXDrawable drawable)
 {
-   /* Atoms are server-wide, so a name interns to the same value on every
-    * connection and can be cached across displays.  XInternAtom is a round
-    * trip and this runs per bind.
-    */
-   static Atom drv, engine_name, gpu_name;
    __GLXDRIdrawable *pdraw = GetGLXDRIDrawable(dpy, drawable);
    Window window = pdraw ? pdraw->xDrawable : (Window) drawable;
+   /* Pbuffers and pixmaps can also be bound through the GLX entry points.
+    * Check the actual X resource without delivering BadWindow to Xlib. */
+   xcb_connection_t *conn = XGetXCBConnection(dpy);
+   if (!conn)
+      return;
+   xcb_get_window_attributes_reply_t *attrs =
+      xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, window), NULL);
+   if (!attrs)
+      return;
+   free(attrs);
    const char *engine =
       glXQueryCurrentRendererStringMESA(GLX_RENDERER_VENDOR_ID_MESA);
    const char *gpu =
       glXQueryCurrentRendererStringMESA(GLX_RENDERER_DEVICE_ID_MESA);
 
-   if (drv == None) {
-      drv = XInternAtom(dpy, "_MESA_DRV", False);
-      engine_name = XInternAtom(dpy, "_MESA_DRV_ENGINE_NAME", False);
-      gpu_name = XInternAtom(dpy, "_MESA_DRV_GPU_NAME", False);
-   }
+   Atom drv = XInternAtom(dpy, "_MESA_DRV", False);
+   Atom engine_name = XInternAtom(dpy, "_MESA_DRV_ENGINE_NAME", False);
+   Atom gpu_name = XInternAtom(dpy, "_MESA_DRV_GPU_NAME", False);
+   if (!drv || !engine_name || !gpu_name)
+      return;
 
 #define SET_PROPERTY(atom, value)                                       \
    XChangeProperty(dpy, window, atom, XA_STRING, 8, PropModeReplace,    \
                    (const unsigned char *) (value), strlen(value))
 
    /* The trigger keys off the name alone, so the value carries nothing. */
-   SET_PROPERTY(drv, "0");
-
    if (engine)
       SET_PROPERTY(engine_name, engine);
    if (gpu)
       SET_PROPERTY(gpu_name, gpu);
+   SET_PROPERTY(drv, "0");
+   XFlush(dpy);
 
 #undef SET_PROPERTY
 }
 
-_GLX_PUBLIC Bool
-glXMakeCurrent(Display * dpy, GLXDrawable draw, GLXContext gc)
+/* All public binding APIs must publish the same runtime metadata. */
+static Bool
+make_current_and_publish(Display *dpy, GLXDrawable draw, GLXDrawable read,
+                         GLXContext ctx, int opcode)
 {
-   Bool ret = MakeContextCurrent(dpy, draw, draw, gc, X_GLXMakeCurrent);
+   Bool ret = MakeContextCurrent(dpy, draw, read, ctx, opcode);
+   static __thread Display *published_display;
+   static __thread GLXDrawable published;
+   static __thread GLXContext published_context;
 
-   /* Only once a context is really bound: unbinding passes None for both, and
-    * the renderer strings have nothing to answer from without a current
-    * context.  Repeating it on every bind would be three X requests for an
-    * unchanged answer, and wined3d rebinds often, so remember the last one.
-    */
-   if (ret && gc != NULL && draw != None) {
-      static __thread GLXDrawable published = None;
-
-      if (published != draw) {
-         published = draw;
-         publish_driver_properties(dpy, draw);
-      }
+   if (ret && ctx && draw &&
+       (published_display != dpy || published != draw ||
+        published_context != ctx)) {
+      publish_driver_properties(dpy, draw);
+      published_display = dpy;
+      published = draw;
+      published_context = ctx;
    }
-
    return ret;
+}
+
+_GLX_PUBLIC Bool
+glXMakeCurrent(Display *dpy, GLXDrawable draw, GLXContext ctx)
+{
+   return make_current_and_publish(dpy, draw, draw, ctx, X_GLXMakeCurrent);
 }
 
 _GLX_PUBLIC Bool
 glXMakeContextCurrent(Display *dpy, GLXDrawable d, GLXDrawable r,
                       GLXContext ctx)
 {
-   return MakeContextCurrent(dpy, d, r, ctx, X_GLXMakeContextCurrent);
+   return make_current_and_publish(dpy, d, r, ctx, X_GLXMakeContextCurrent);
 }
 
 _GLX_PUBLIC Bool
 glXMakeCurrentReadSGI(Display *dpy, GLXDrawable d, GLXDrawable r,
                       GLXContext ctx)
 {
-   return MakeContextCurrent(dpy, d, r, ctx, X_GLXvop_MakeCurrentReadSGI);
+   return make_current_and_publish(dpy, d, r, ctx, X_GLXvop_MakeCurrentReadSGI);
 }
