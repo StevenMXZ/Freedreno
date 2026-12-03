@@ -139,6 +139,9 @@ struct loader_dri3_drawable {
 
    /* Last received UST/MSC values for pixmap present complete */
    uint64_t ust, msc;
+   uint64_t queued_msc;
+   int64_t last_present_submit_ns;
+   bool queued_msc_valid;
 
    /* Last received UST/MSC values from present notify msc event */
    uint64_t notify_ust, notify_msc;
@@ -172,7 +175,8 @@ struct loader_dri3_drawable {
    /* Currently protects the following fields:
     * event_cnd, has_event_waiter,
     * recv_sbc, ust, msc, recv_msc_serial,
-    * notify_ust, notify_msc
+    * notify_ust, notify_msc, queued_msc, last_present_submit_ns,
+    * queued_msc_valid
     */
    mtx_t mtx;
    cnd_t event_cnd;

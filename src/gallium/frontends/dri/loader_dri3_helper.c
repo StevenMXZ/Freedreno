@@ -37,6 +37,7 @@
 #include "pipe/p_screen.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "dri_screen.h"
@@ -422,6 +423,9 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
    draw->multiplanes_available = multiplanes_available;
    draw->prefer_back_buffer_reuse = prefer_back_buffer_reuse;
    draw->queries_buffer_age = false;
+   draw->queued_msc_valid = false;
+   draw->queued_msc = 0;
+   draw->last_present_submit_ns = 0;
 
    draw->have_back = 0;
    draw->have_fake_front = 0;
@@ -531,10 +535,15 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
           * Since events can be received out of order, don't let recv_sbc go
           * back unless for wraparound.
           */
-         if (recv_sbc <= draw->send_sbc && draw->recv_sbc <= recv_sbc)
+         if (recv_sbc <= draw->send_sbc && draw->recv_sbc <= recv_sbc) {
             draw->recv_sbc = recv_sbc;
-         else if (recv_sbc == (draw->recv_sbc + 0x100000001ULL))
+            draw->ust = ce->ust;
+            draw->msc = ce->msc;
+         } else if (recv_sbc == (draw->recv_sbc + 0x100000001ULL)) {
             draw->recv_sbc = recv_sbc - 0x100000000ULL;
+            draw->ust = ce->ust;
+            draw->msc = ce->msc;
+         }
 
          /* When moving from flip to copy, we assume that we can allocate in
           * a more optimal way if we don't need to cater for the display
@@ -560,8 +569,6 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
          }
          draw->last_present_mode = ce->mode;
 
-         draw->ust = ce->ust;
-         draw->msc = ce->msc;
       } else if (ce->serial == draw->eid) {
          draw->notify_ust = ce->ust;
          draw->notify_msc = ce->msc;
@@ -1114,50 +1121,52 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
    if (draw->type == LOADER_DRI3_DRAWABLE_WINDOW) {
       dri3_fence_reset(draw->conn, back);
 
-      /* Compute when we want the frame shown by taking the last known
-       * successful MSC and adding in a swap interval for each outstanding swap
-       * request. target_msc=divisor=remainder=0 means "Use glXSwapBuffers()
-       * semantic"
-       */
+      const int64_t now = os_time_get_nano();
+      const bool resync = !draw->last_present_submit_ns ||
+                          now - draw->last_present_submit_ns > 100000000;
+
       if (target_msc == 0 && divisor == 0 && remainder == 0) {
-         /* Wait for previous send present request gets its complete event
-          * to update the window msc before send next present request.
-          *
-          * This is to prevent we send too many present requests before we
-          * get an up to date msc value from server when application
-          * start or pause for a while. Otherwise most of the sent
-          * request will be wasted as server just use the latest one and
-          * skip all the previous ones before a vblank. This also match the
-          * swap behavior for interval != 0.
-          *
-          * For example, client side window msc is 0 at the beginning,
-          * when swap interval=1, we will send present request with target
-          * msc = 1, 2, 3, ..., N, before server send back the complete
-          * event for target msc = 1.
-          *
-          * But server side window msc is way bigger than N, so it will
-          * think all these present requests are outdated and just show the
-          * Nth request at the next vblank. [1 .. N-1] requests are skipped.
-          */
-         if (draw->swap_interval != 0) {
-            while (draw->recv_sbc != draw->send_sbc) {
-               if (!dri3_wait_for_event_locked(draw, NULL))
-                  break;
+         if (draw->swap_interval > 0) {
+            /* Re-anchor MSC on startup, after a pause or an explicit swap.
+             * Otherwise queue consecutive targets and let IdleNotify
+             * provide backpressure when no back buffer is available.
+             */
+            if (resync || !draw->queued_msc_valid) {
+               while (draw->recv_sbc != draw->send_sbc) {
+                  if (!dri3_wait_for_event_locked(draw, NULL))
+                     break;
+               }
             }
+
+            uint64_t base_msc = draw->msc;
+            if (!resync && draw->queued_msc_valid &&
+                draw->recv_sbc != draw->send_sbc)
+               base_msc = MAX2(base_msc, draw->queued_msc);
+
+            target_msc = base_msc + draw->swap_interval;
+            draw->queued_msc = target_msc;
+            draw->queued_msc_valid = !resync &&
+               (draw->queued_msc_valid || draw->recv_sbc == draw->send_sbc);
+         } else {
+            if (draw->swap_interval < 0) {
+               while (draw->recv_sbc != draw->send_sbc) {
+                  if (!dri3_wait_for_event_locked(draw, NULL))
+                     break;
+               }
+            }
+            target_msc = draw->msc + abs(draw->swap_interval);
+            draw->queued_msc_valid = false;
          }
-         target_msc = draw->msc + abs(draw->swap_interval);
-      } else if (divisor == 0 && remainder > 0) {
-         /* From the GLX_OML_sync_control spec:
-          *     "If <divisor> = 0, the swap will occur when MSC becomes
-          *      greater than or equal to <target_msc>."
-          *
-          * Note that there's no mention of the remainder.  The Present
-          * extension throws BadValue for remainder != 0 with divisor == 0, so
-          * just drop the passed in value.
-          */
-         remainder = 0;
+      } else {
+         draw->queued_msc_valid = false;
+
+         if (divisor == 0 && remainder > 0) {
+            /* A nonzero remainder with a zero divisor is ignored. */
+            remainder = 0;
+         }
       }
 
+      draw->last_present_submit_ns = os_time_get_nano();
       ++draw->send_sbc;
 
       /* From the GLX_EXT_swap_control spec
