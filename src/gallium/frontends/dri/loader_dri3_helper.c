@@ -299,7 +299,8 @@ static void
 dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
    switch (draw->last_present_mode) {
-   case XCB_PRESENT_COMPLETE_MODE_FLIP: {
+   case XCB_PRESENT_COMPLETE_MODE_FLIP:
+   case XCB_PRESENT_COMPLETE_MODE_COPY: {
       if (draw->swap_interval == 0)
          draw->max_num_back = 4;
       else
