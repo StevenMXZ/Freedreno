@@ -45,25 +45,10 @@ get_relative_ms(uint64_t abs_timeout_ns)
  * kgsl_safe_ioctl() is not enough here: a restarted wait has to have its
  * timeout adjusted, or we could wait substantially longer than asked.
  */
-static void
-kgsl_pipe_update_retired_ts(struct kgsl_pipe *kgsl_pipe, uint32_t timestamp)
-{
-   uint32_t cur = p_atomic_read(&kgsl_pipe->last_retired_ts);
-   while ((int32_t)(timestamp - cur) > 0) {
-      uint32_t prev = p_atomic_cmpxchg(&kgsl_pipe->last_retired_ts, cur, timestamp);
-      if (prev == cur)
-         break;
-      cur = prev;
-   }
-}
-
 static bool
-kgsl_timestamp_retired_direct(struct kgsl_pipe *kgsl_pipe, int fd,
-                              unsigned int context_id, unsigned int timestamp)
+kgsl_timestamp_retired_direct(int fd, unsigned int context_id,
+                              unsigned int timestamp)
 {
-   if ((int32_t)(p_atomic_read(&kgsl_pipe->last_retired_ts) - timestamp) >= 0)
-      return true;
-
    struct kgsl_cmdstream_readtimestamp_ctxtid req = {
       .context_id = context_id,
       .type = KGSL_TIMESTAMP_RETIRED,
@@ -72,18 +57,13 @@ kgsl_timestamp_retired_direct(struct kgsl_pipe *kgsl_pipe, int fd,
    if (kgsl_safe_ioctl(fd, IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID, &req))
       return false;
 
-   kgsl_pipe_update_retired_ts(kgsl_pipe, req.timestamp);
    return (int32_t)(req.timestamp - timestamp) >= 0;
 }
 
 static int
-wait_timestamp_safe(struct kgsl_pipe *kgsl_pipe, int fd,
-                    unsigned int context_id, unsigned int timestamp,
+wait_timestamp_safe(int fd, unsigned int context_id, unsigned int timestamp,
                     uint64_t abs_timeout_ns)
 {
-   if ((int32_t)(p_atomic_read(&kgsl_pipe->last_retired_ts) - timestamp) >= 0)
-      return 0;
-
    int timeout_ms = get_relative_ms(abs_timeout_ns);
 
    /*
@@ -92,7 +72,7 @@ wait_timestamp_safe(struct kgsl_pipe *kgsl_pipe, int fd,
     * directly, so this remains a non-blocking poll.
     */
    if (timeout_ms == 0)
-      return kgsl_timestamp_retired_direct(kgsl_pipe, fd, context_id, timestamp) ?
+      return kgsl_timestamp_retired_direct(fd, context_id, timestamp) ?
              0 : (errno = ETIMEDOUT, -1);
 
    struct kgsl_device_waittimestamp_ctxtid wait = {
@@ -103,11 +83,6 @@ wait_timestamp_safe(struct kgsl_pipe *kgsl_pipe, int fd,
 
    while (true) {
       int ret = ioctl(fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &wait);
-
-      if (ret == 0) {
-         kgsl_pipe_update_retired_ts(kgsl_pipe, timestamp);
-         return 0;
-      }
 
       if (ret == -1 && (errno == EINTR || errno == EAGAIN)) {
          int timeout_ms = get_relative_ms(abs_timeout_ns);
@@ -194,7 +169,7 @@ kgsl_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence,
     * helper below works on an absolute deadline (so restarted waits do not
     * extend it).
     */
-   return wait_timestamp_safe(kgsl_pipe, pipe->dev->fd, kgsl_pipe->queue_id,
+   return wait_timestamp_safe(pipe->dev->fd, kgsl_pipe->queue_id,
                               fence->kfence,
                               os_time_get_absolute_timeout(timeout));
 }
