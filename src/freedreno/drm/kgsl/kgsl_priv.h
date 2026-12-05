@@ -54,6 +54,7 @@ struct kgsl_pipe {
    uint32_t gmem_size;
    uint64_t gmem_base;
    uint32_t queue_id;
+   uint32_t last_retired_ts;
 };
 FD_DEFINE_CAST(fd_pipe, kgsl_pipe);
 
