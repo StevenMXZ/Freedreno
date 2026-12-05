@@ -65,30 +65,6 @@ kgsl_probe_dma_heap(struct kgsl_device *kgsl_dev)
             dma_heap_path, ion_path, strerror(errno));
 }
 
-static bool
-kgsl_is_memory_type_supported(int fd, uint32_t flags)
-{
-   struct kgsl_gpumem_alloc_id req_alloc = {
-      .flags = flags,
-      .size = 0x1000,
-   };
-
-   if (kgsl_safe_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &req_alloc))
-      return false;
-
-   /* The kernel echoes back the *actual* flags it used. Some KGSL
-    * versions silently strip unsupported flags (e.g. IOCOHERENT on
-    * GPUs that lack IO-coherence) instead of failing the ioctl.
-    * Detect this by checking the requested bits are still present.
-    */
-   bool supported = (req_alloc.flags & flags) == flags;
-
-   struct kgsl_gpumem_free_id req_free = { .id = req_alloc.id };
-   kgsl_safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req_free);
-
-   return supported;
-}
-
 struct fd_device *
 kgsl_device_new(int fd)
 {
@@ -116,9 +92,6 @@ kgsl_device_new(int fd)
    dev->features |= FD_FEATURE_SHARED_IMAGE;
 #endif
    dev->bo_size = sizeof(struct kgsl_bo);
-   dev->has_cached_coherent = kgsl_is_memory_type_supported(
-      fd, KGSL_MEMFLAGS_IOCOHERENT |
-             (KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT));
 
    kgsl_probe_dma_heap(kgsl_dev);
 
