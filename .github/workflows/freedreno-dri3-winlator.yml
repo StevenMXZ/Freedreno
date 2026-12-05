@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - '26.3.0'
+          - '26.3.0-perf'
           - '27.0.0'
       revision:
         description: Driver revision number (e.g. 2 for R2)
