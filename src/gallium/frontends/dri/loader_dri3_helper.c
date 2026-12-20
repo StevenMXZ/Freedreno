@@ -34,6 +34,7 @@
 
 #include "loader_dri_helper.h"
 #include "loader_dri3_helper.h"
+#include "loader_dri3_present.h"
 #include "pipe/p_screen.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -299,7 +300,8 @@ static void
 dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
    switch (draw->last_present_mode) {
-   case XCB_PRESENT_COMPLETE_MODE_FLIP: {
+   case XCB_PRESENT_COMPLETE_MODE_FLIP:
+   case XCB_PRESENT_COMPLETE_MODE_COPY: {
       if (draw->swap_interval == 0)
          draw->max_num_back = 4;
       else
@@ -575,7 +577,11 @@ dri3_handle_present_event(struct loader_dri3_drawable *draw,
       for (b = 0; b < ARRAY_SIZE(draw->buffers); b++) {
          struct loader_dri3_buffer *buf = draw->buffers[b];
 
-         if (buf && buf->pixmap == ie->pixmap)
+         /* No SyncFence XID is available on Winlator. Preserve upstream's
+          * stale-event protection by matching the presentation serial.
+          */
+         if (buf && loader_dri3_idle_matches(buf->pixmap, buf->last_swap,
+                                            ie->pixmap, ie->serial, ie->idle_fence))
             buf->busy = 0;
       }
       break;
