@@ -1125,11 +1125,15 @@ freedreno_profile_record(const struct loader_dri3_drawable *draw,
       return;
    }
 
+   const int cap_fd = (draw->dri_drawable && draw->dri_drawable->wants_acquire_fence) ? 1 : 0;
+   const int sync_mode = draw->dri_drawable ? draw->dri_drawable->last_swap_sync : 0;
+   const char *sync_name = sync_mode == 1 ? "fd" : (sync_mode == 2 ? "cpu" : "off");
+
    if (!slot->announced) {
       slot->announced = true;
       fprintf(stderr,
-              "FreedrenoProfile enabled window=0x%x mode=%s interval=%d buffers=%d\n",
-              id, is_copy ? "COPY" : "FLIP", interval, num_back);
+              "FreedrenoProfile enabled window=0x%x mode=%s interval=%d buffers=%d cap_fd=%d sync=%s\n",
+              id, is_copy ? "COPY" : "FLIP", interval, num_back, cap_fd, sync_name);
       fflush(stderr);
    }
 
@@ -1154,13 +1158,13 @@ freedreno_profile_record(const struct loader_dri3_drawable *draw,
       fprintf(stderr,
               "FreedrenoProfile window=0x%x frames=%llu producer_fps=%.1f "
               "swap_cpu_ms=%.3f flush_ms=%.3f back_wait_ms=%.3f present_ms=%.3f "
-              "mode=%s interval=%d buffers=%d\n",
+              "mode=%s interval=%d buffers=%d cap_fd=%d sync=%s\n",
               id, (unsigned long long) slot->frames, fps,
               (double) slot->swap_cpu_ns * inv,
               (double) slot->flush_ns * inv,
               (double) slot->back_wait_ns * inv,
               (double) slot->present_ns * inv,
-              slot->last_mode ? "COPY" : "FLIP", interval, num_back);
+              slot->last_mode ? "COPY" : "FLIP", interval, num_back, cap_fd, sync_name);
       fprintf(stderr,
               "FreedrenoFrameGap window=0x%x max_ms=%.3f avg_ms=%.3f\n",
               id, (double) slot->gap_max_ns / 1e6,

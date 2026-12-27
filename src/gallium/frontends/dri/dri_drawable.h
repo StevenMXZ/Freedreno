@@ -65,6 +65,7 @@ struct dri_drawable
    bool flushing; /* prevents recursion in dri_flush */
    bool wants_acquire_fence;
    int pending_acquire_fence_fd;
+   int last_swap_sync; /* 0=off, 1=fd, 2=cpu */
 
    /**
     * Private data from the loader.  We just hold on to it and pass

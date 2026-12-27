@@ -545,17 +545,23 @@ dri_flush(struct dri_context *ctx,
              * on GPU completion without blocking the CPU in SwapBuffers.
              */
             drawable->pending_acquire_fence_fd = fence_fd;
+            drawable->last_swap_sync = 1;
             screen->fence_reference(screen, &new_fence, NULL);
          } else if (new_fence) {
             /* Fallback when the server does not advertise acquire-fence fd
              * support or the driver cannot export a sync_file fd.
              */
+            drawable->last_swap_sync = 2;
             screen->fence_finish(screen, NULL, new_fence, OS_TIMEOUT_INFINITE);
             screen->fence_reference(screen, &new_fence, NULL);
+         } else {
+            drawable->last_swap_sync = 0;
          }
          if (drawable->throttle_fence)
             screen->fence_reference(screen, &drawable->throttle_fence, NULL);
       } else {
+         if (reason == __DRI2_THROTTLE_SWAPBUFFER)
+            drawable->last_swap_sync = 0;
          /* throttle on the previous fence */
          if (drawable->throttle_fence) {
             screen->fence_finish(screen, NULL, drawable->throttle_fence, OS_TIMEOUT_INFINITE);
