@@ -22,7 +22,9 @@
  */
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 #include <string.h>
 
@@ -1028,6 +1030,134 @@ dri3_flush_present_events(struct loader_dri3_drawable *draw)
    }
 }
 
+struct freedreno_profile_slot {
+   uint32_t drawable;
+   bool active;
+   bool announced;
+   uint64_t window_start_ns;
+   uint64_t last_swap_ns;
+   uint64_t frames;
+   uint64_t swap_cpu_ns;
+   uint64_t flush_ns;
+   uint64_t back_wait_ns;
+   uint64_t present_ns;
+   uint64_t gap_sum_ns;
+   uint64_t gap_max_ns;
+   int last_mode;
+};
+
+static simple_mtx_t freedreno_profile_mtx = SIMPLE_MTX_INITIALIZER;
+static struct freedreno_profile_slot freedreno_profile_slots[8];
+
+static bool
+freedreno_profile_enabled(void)
+{
+   static int cached = -1;
+   if (__builtin_expect(cached < 0, 0)) {
+      const char *env = getenv("FREEDRENO_PROFILE");
+      cached = (env && strcmp(env, "1") == 0) ? 1 : 0;
+   }
+   return cached == 1;
+}
+
+static uint64_t
+freedreno_profile_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+static void
+freedreno_profile_record(const struct loader_dri3_drawable *draw,
+                         uint64_t t_start, uint64_t t_after_flush,
+                         uint64_t t_after_back, uint64_t t_after_present,
+                         uint64_t t_end, bool is_copy)
+{
+   uint32_t id = draw->drawable;
+   int num_back = draw->num_back;
+   int interval = draw->swap_interval;
+   int mode = is_copy ? 1 : 0;
+
+   simple_mtx_lock(&freedreno_profile_mtx);
+   struct freedreno_profile_slot *slot = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(freedreno_profile_slots); i++) {
+      if (freedreno_profile_slots[i].active &&
+          freedreno_profile_slots[i].drawable == id) {
+         slot = &freedreno_profile_slots[i];
+         break;
+      }
+   }
+   if (!slot) {
+      for (unsigned i = 0; i < ARRAY_SIZE(freedreno_profile_slots); i++) {
+         if (!freedreno_profile_slots[i].active) {
+            slot = &freedreno_profile_slots[i];
+            memset(slot, 0, sizeof(*slot));
+            slot->active = true;
+            slot->drawable = id;
+            slot->window_start_ns = t_end;
+            break;
+         }
+      }
+   }
+   if (!slot) {
+      simple_mtx_unlock(&freedreno_profile_mtx);
+      return;
+   }
+
+   if (!slot->announced) {
+      slot->announced = true;
+      fprintf(stderr,
+              "FreedrenoProfile enabled window=0x%x mode=%s interval=%d buffers=%d\n",
+              id, is_copy ? "COPY" : "FLIP", interval, num_back);
+      fflush(stderr);
+   }
+
+   if (slot->last_swap_ns) {
+      uint64_t gap = t_end >= slot->last_swap_ns ? t_end - slot->last_swap_ns : 0;
+      slot->gap_sum_ns += gap;
+      if (gap > slot->gap_max_ns)
+         slot->gap_max_ns = gap;
+   }
+   slot->last_swap_ns = t_end;
+   slot->frames++;
+   slot->flush_ns += t_after_flush >= t_start ? t_after_flush - t_start : 0;
+   slot->back_wait_ns += t_after_back >= t_after_flush ? t_after_back - t_after_flush : 0;
+   slot->present_ns += t_after_present >= t_after_back ? t_after_present - t_after_back : 0;
+   slot->swap_cpu_ns += t_end >= t_start ? t_end - t_start : 0;
+   slot->last_mode = mode;
+
+   uint64_t elapsed = t_end >= slot->window_start_ns ? t_end - slot->window_start_ns : 0;
+   if (elapsed >= 2000000000ULL && slot->frames > 0) {
+      double fps = (double) slot->frames * 1e9 / (double) elapsed;
+      double inv = 1.0 / ((double) slot->frames * 1e6);
+      fprintf(stderr,
+              "FreedrenoProfile window=0x%x frames=%llu producer_fps=%.1f "
+              "swap_cpu_ms=%.3f flush_ms=%.3f back_wait_ms=%.3f present_ms=%.3f "
+              "mode=%s interval=%d buffers=%d\n",
+              id, (unsigned long long) slot->frames, fps,
+              (double) slot->swap_cpu_ns * inv,
+              (double) slot->flush_ns * inv,
+              (double) slot->back_wait_ns * inv,
+              (double) slot->present_ns * inv,
+              slot->last_mode ? "COPY" : "FLIP", interval, num_back);
+      fprintf(stderr,
+              "FreedrenoFrameGap window=0x%x max_ms=%.3f avg_ms=%.3f\n",
+              id, (double) slot->gap_max_ns / 1e6,
+              (double) slot->gap_sum_ns * inv);
+      fflush(stderr);
+      slot->window_start_ns = t_end;
+      slot->frames = 0;
+      slot->swap_cpu_ns = 0;
+      slot->flush_ns = 0;
+      slot->back_wait_ns = 0;
+      slot->present_ns = 0;
+      slot->gap_sum_ns = 0;
+      slot->gap_max_ns = 0;
+   }
+   simple_mtx_unlock(&freedreno_profile_mtx);
+}
+
 /** loader_dri3_swap_buffers_msc
  *
  * Make the current back buffer visible using the present extension
@@ -1071,9 +1201,15 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
    if (!draw->have_back || draw->type == LOADER_DRI3_DRAWABLE_PIXMAP)
       return ret;
 
+   bool profile = freedreno_profile_enabled();
+   bool profile_copy = false;
+   uint64_t t_start = profile ? freedreno_profile_now_ns() : 0;
+
    draw->vtable->flush_drawable(draw, flush_flags);
+   uint64_t t_after_flush = profile ? freedreno_profile_now_ns() : 0;
 
    back = dri3_find_back_alloc(draw);
+   uint64_t t_after_back = profile ? freedreno_profile_now_ns() : 0;
    /* Could only happen when error case, like display is already closed. */
    if (!back)
       return ret;
@@ -1192,8 +1328,10 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
        * buffer slot due to lack of local blit capabilities, make sure
        * the server doesn't flip and we deadlock.
        */
-      if (draw->cur_blit_source != -1)
+      if (draw->cur_blit_source != -1) {
          options |= XCB_PRESENT_OPTION_COPY;
+         profile_copy = true;
+      }
 
       if (draw->multiplanes_available)
          options |= XCB_PRESENT_OPTION_SUBOPTIMAL;
@@ -1278,6 +1416,10 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
    }
 
    xcb_flush(draw->conn);
+   if (profile) {
+      uint64_t t_end = freedreno_profile_now_ns();
+      freedreno_profile_record(draw, t_start, t_after_flush, t_after_back, t_end, t_end, profile_copy);
+   }
    if (draw->stamp)
       ++(*draw->stamp);
 

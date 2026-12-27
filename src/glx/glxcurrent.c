@@ -11,6 +11,9 @@
  */
 
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib-xcb.h>
 
@@ -236,6 +239,19 @@ publish_driver_properties(Display *dpy, GLXDrawable drawable)
       SET_PROPERTY(gpu_name, gpu);
    SET_PROPERTY(drv, "0");
    XFlush(dpy);
+   {
+      static int profile_cached = -1;
+      if (__builtin_expect(profile_cached < 0, 0)) {
+         const char *env = getenv("FREEDRENO_PROFILE");
+         profile_cached = (env && strcmp(env, "1") == 0) ? 1 : 0;
+      }
+      if (profile_cached == 1) {
+         fprintf(stderr, "FreedrenoHUD window=0x%lx engine=%s gpu=%s\n",
+                 (unsigned long) window, engine ? engine : "(null)",
+                 gpu ? gpu : "(null)");
+         fflush(stderr);
+      }
+   }
 
 #undef SET_PROPERTY
 }
