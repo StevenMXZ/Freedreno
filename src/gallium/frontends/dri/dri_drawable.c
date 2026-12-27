@@ -449,12 +449,31 @@ notify_before_flush_cb(void* _args)
          pipe->invalidate_resource(pipe, args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL]);
    }
 
+   uint64_t t_nb0 = 0;
+   static int nb_prof = -1;
+   if (__builtin_expect(nb_prof < 0, 0)) {
+      const char *env = getenv("FREEDRENO_PROFILE");
+      nb_prof = (env && strcmp(env, "1") == 0) ? 1 : 0;
+   }
+   if (nb_prof == 1 && args->drawable) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      t_nb0 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+   }
+
    if (args->ctx->hud) {
       hud_run(args->ctx->hud, args->ctx->st->cso_context,
               args->drawable->textures[ST_ATTACHMENT_BACK_LEFT]);
    }
 
    pipe->flush_resource(pipe, args->drawable->textures[ST_ATTACHMENT_BACK_LEFT]);
+
+   if (nb_prof == 1 && args->drawable) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      uint64_t t_nb1 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+      args->drawable->last_notify_flush_ns = t_nb1 >= t_nb0 ? t_nb1 - t_nb0 : 0;
+   }
 }
 
 /**
@@ -501,6 +520,7 @@ dri_flush(struct dri_context *ctx,
       t1 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
       drawable->last_glthread_finish_ns = t1 >= t0 ? t1 - t0 : 0;
       drawable->last_st_flush_ns = 0;
+      drawable->last_notify_flush_ns = 0;
       drawable->last_fence_fd_ns = 0;
    }
 

@@ -68,6 +68,7 @@ struct dri_drawable
    int last_swap_sync; /* 0=off, 1=fd, 2=cpu */
    uint64_t last_glthread_finish_ns;
    uint64_t last_st_flush_ns;
+   uint64_t last_notify_flush_ns;
    uint64_t last_fence_fd_ns;
 
    /**

@@ -665,6 +665,8 @@ fd_launch_grid(struct pipe_context *pctx,
        info->grid[0], info->grid[1], info->grid[2]);
 
    fd_batch_needs_flush(batch);
+   if (ctx->flush_prof.enabled == 1)
+      ctx->flush_prof.cs++;
    ctx->launch_grid(ctx, info);
 
    fd_batch_reference(&ctx->batch, save_batch);

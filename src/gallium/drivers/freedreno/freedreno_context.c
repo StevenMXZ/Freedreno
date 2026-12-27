@@ -174,7 +174,8 @@ out:
          const double inv_ms = inv_f / 1e6;
          fprintf(stderr,
                  "FreedrenoFlush ctx=%p frames=%llu flushes=%llu batches=%.2f/f "
-                 "(sys=%.2f gmem=%.2f nd=%.2f res=%.2f) draws=%.1f/f "
+                 "(sys=%.2f gmem=%.2f nd=%.2f res=%.2f) draws=%.1f/f cs=%.1f/f "
+                 "fwb=(w=%.2f r=%.2f nd=%.2f draw=%.2f) dep=%.2f "
                  "total_ms=%.3f (deps=%.3f emit=%.3f ring=%.3f clean=%.3f)\n",
                  ctx,
                  (unsigned long long)ctx->flush_prof.frames,
@@ -185,6 +186,12 @@ out:
                  (double)ctx->flush_prof.nondraw * inv_f,
                  (double)ctx->flush_prof.restore * inv_f,
                  (double)ctx->flush_prof.draws * inv_f,
+                 (double)ctx->flush_prof.cs * inv_f,
+                 (double)ctx->flush_prof.fwb_w * inv_f,
+                 (double)ctx->flush_prof.fwb_r * inv_f,
+                 (double)ctx->flush_prof.fwb_nd * inv_f,
+                 (double)ctx->flush_prof.fwb_draw * inv_f,
+                 (double)ctx->flush_prof.add_dep * inv_f,
                  (double)ctx->flush_prof.total_ns * inv_ms,
                  (double)ctx->flush_prof.deps_ns * inv_ms,
                  (double)ctx->flush_prof.emit_ns * inv_ms,
@@ -200,6 +207,12 @@ out:
          ctx->flush_prof.nondraw = 0;
          ctx->flush_prof.restore = 0;
          ctx->flush_prof.draws = 0;
+         ctx->flush_prof.cs = 0;
+         ctx->flush_prof.fwb_w = 0;
+         ctx->flush_prof.fwb_r = 0;
+         ctx->flush_prof.fwb_nd = 0;
+         ctx->flush_prof.fwb_draw = 0;
+         ctx->flush_prof.add_dep = 0;
          ctx->flush_prof.total_ns = 0;
          ctx->flush_prof.deps_ns = 0;
          ctx->flush_prof.emit_ns = 0;

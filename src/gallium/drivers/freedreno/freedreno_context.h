@@ -644,6 +644,12 @@ struct fd_context {
       uint64_t nondraw;
       uint64_t restore;
       uint64_t draws;
+      uint64_t cs;
+      uint64_t fwb_w;
+      uint64_t fwb_r;
+      uint64_t fwb_nd;
+      uint64_t fwb_draw;
+      uint64_t add_dep;
       uint64_t total_ns;
       uint64_t deps_ns;
       uint64_t emit_ns;

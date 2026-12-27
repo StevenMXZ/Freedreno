@@ -568,6 +568,13 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
             return;
          }
 
+         if (batch->ctx->flush_prof.enabled == 1) {
+            batch->ctx->flush_prof.fwb_w++;
+            if (track->write_batch->nondraw)
+               batch->ctx->flush_prof.fwb_nd++;
+            else
+               batch->ctx->flush_prof.fwb_draw++;
+         }
          flush_write_batch(rsc);
       }
 
@@ -580,6 +587,8 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
           * fd_bc_invalidate_batch()
           */
          fd_batch_reference(&b, dep);
+         if (batch->ctx->flush_prof.enabled == 1)
+            batch->ctx->flush_prof.add_dep++;
          fd_batch_add_dep(batch, b);
          fd_bc_invalidate_batch(b, false);
          fd_batch_reference_locked(&b, NULL);
@@ -619,6 +628,13 @@ fd_batch_resource_read_slowpath(struct fd_batch *batch, struct fd_resource *rsc)
          return;
       }
 
+      if (batch->ctx->flush_prof.enabled == 1) {
+         batch->ctx->flush_prof.fwb_r++;
+         if (track->write_batch->nondraw)
+            batch->ctx->flush_prof.fwb_nd++;
+         else
+            batch->ctx->flush_prof.fwb_draw++;
+      }
       flush_write_batch(rsc);
    }
 
