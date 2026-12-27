@@ -1337,6 +1337,55 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
    struct fd_resource *src = fd_resource(info->src.resource);
    struct fd_resource *dst = fd_resource(info->dst.resource);
 
+   if ((info->src.resource->target == PIPE_BUFFER) &&
+       (info->dst.resource->target == PIPE_BUFFER) &&
+       FD_DBG(SYSMEM) &&
+       ctx->batch && !ctx->batch->nondraw &&
+       src != dst &&
+       info->src.box.x >= 0 && info->dst.box.x >= 0 &&
+       info->src.box.width > 0 &&
+       info->src.box.width == info->dst.box.width &&
+       info->src.box.y == 0 && info->src.box.height == 1 &&
+       info->src.box.z == 0 && info->src.box.depth == 1 &&
+       info->dst.box.y == 0 && info->dst.box.height == 1 &&
+       info->dst.box.z == 0 && info->dst.box.depth == 1 &&
+       info->src.level == 0 && info->dst.level == 0 &&
+       ((info->src.box.x | info->dst.box.x | info->src.box.width) & 3) == 0 &&
+       info->src.box.width <= 0x100000) {
+      struct fd_batch *dbatch = NULL;
+      fd_batch_reference(&dbatch, ctx->batch);
+
+      fd_screen_lock(ctx->screen);
+      fd_batch_resource_read(dbatch, src);
+      fd_batch_resource_write(dbatch, dst);
+      fd_screen_unlock(ctx->screen);
+
+      if (!dbatch->flushed) {
+         if (ctx->flush_prof.enabled == 1)
+            ctx->flush_prof.bl_rb++;
+         fd_batch_needs_flush(dbatch);
+         fd_cs cs(dbatch->draw);
+         uint64_t src_iova = fd_bo_get_iova(src->bo) + (uint64_t)info->src.box.x;
+         uint64_t dst_iova = fd_bo_get_iova(dst->bo) + (uint64_t)info->dst.box.x;
+         uint32_t dwords = (uint32_t)info->src.box.width >> 2;
+
+         fd6_emit_flushes<CHIP>(ctx, cs,
+                                FD6_FLUSH_CACHE | FD6_WAIT_FOR_IDLE | FD6_WAIT_FOR_ME);
+         fd_pkt7(cs, CP_MEMCPY, 5)
+            .add(dwords)
+            .add((uint32_t)src_iova)
+            .add((uint32_t)(src_iova >> 32))
+            .add((uint32_t)dst_iova)
+            .add((uint32_t)(dst_iova >> 32));
+         fd6_emit_flushes<CHIP>(ctx, cs,
+                                FD6_WAIT_MEM_WRITES | FD6_INVALIDATE_CACHE |
+                                FD6_WAIT_FOR_IDLE | FD6_WAIT_FOR_ME);
+         fd_batch_reference(&dbatch, NULL);
+         return true;
+      }
+      fd_batch_reference(&dbatch, NULL);
+   }
+
    fd6_validate_format(ctx, src, info->src.format);
    fd6_validate_format(ctx, dst, info->dst.format);
 
