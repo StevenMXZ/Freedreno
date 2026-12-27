@@ -71,10 +71,11 @@ struct loader_dri3_buffer {
    uint32_t     flags;
    uint32_t     width, height;
    uint64_t     last_swap;
+   void        *dx_ahb;
 };
 
 
-#define LOADER_DRI3_MAX_BACK   4
+#define LOADER_DRI3_MAX_BACK   6
 #define LOADER_DRI3_BACK_ID(i) (i)
 #define LOADER_DRI3_FRONT_ID   (LOADER_DRI3_MAX_BACK)
 
@@ -178,6 +179,17 @@ struct loader_dri3_drawable {
    cnd_t event_cnd;
    unsigned last_special_event_sequence;
    bool has_event_waiter;
+
+   /* Optional Android DisplayX+ (@displayx) zero-copy presentation state */
+   int dx_fd;
+   uint8_t dx_swapchain_id;
+   bool dx_created;
+   bool dx_disabled;
+   bool dx_needs_reset;
+   uint64_t dx_present_id;
+   uint32_t dx_width;
+   uint32_t dx_height;
+   uint32_t dx_present_mode;
 };
 
 PUBLIC void

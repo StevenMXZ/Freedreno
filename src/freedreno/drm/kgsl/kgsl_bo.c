@@ -16,6 +16,8 @@
 
 #if DETECT_OS_ANDROID
 #include <android/hardware_buffer.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 
 #include "drm-uapi/drm_fourcc.h"
@@ -572,11 +574,28 @@ kgsl_bo_new_shared_image(struct fd_device *dev, uint32_t width, uint32_t height,
                AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
    };
 
+   const char *dx_env = getenv("FREEDRENO_DISPLAYX");
+   const uint64_t legacy_usage = desc.usage;
+   if (dx_env && strcmp(dx_env, "1") == 0) {
+      desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                   AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                   AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+   }
+
    AHardwareBuffer *ahbuf = NULL;
    if (ahb.allocate(&desc, &ahbuf)) {
-      ERROR_MSG("AHardwareBuffer_allocate failed for %ux%u fourcc 0x%08x",
-                width, height, fourcc);
-      return NULL;
+      if (desc.usage != legacy_usage) {
+         desc.usage = legacy_usage;
+         if (ahb.allocate(&desc, &ahbuf)) {
+            ERROR_MSG("AHardwareBuffer_allocate failed for %ux%u fourcc 0x%08x",
+                      width, height, fourcc);
+            return NULL;
+         }
+      } else {
+         ERROR_MSG("AHardwareBuffer_allocate failed for %ux%u fourcc 0x%08x",
+                   width, height, fourcc);
+         return NULL;
+      }
    }
 
    /* Re-describe: the allocator chose the pitch, and the layout above us has

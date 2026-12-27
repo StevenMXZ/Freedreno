@@ -51,6 +51,235 @@
 #define LUDASHI_PRESENT_CAP_ACQUIRE_FENCE_FD (1u << 16)
 #define LUDASHI_PRESENT_PIXMAP_WITH_FENCE_OPCODE 0x70
 
+#include "util/detect_os.h"
+
+#if DETECT_OS_ANDROID
+#include <dlfcn.h>
+#include <errno.h>
+#include <poll.h>
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stdatomic.h>
+
+enum {
+   FD_DX_OP_CREATE = 1,
+   FD_DX_OP_DESTROY = 2,
+   FD_DX_OP_PRESENT = 3,
+   FD_DX_OP_COMPLETE = 4,
+   FD_DX_OP_RESET = 5,
+   FD_DX_VK_FORMAT_R8G8B8A8_UNORM = 37,
+};
+
+static struct {
+   bool init;
+   bool ok;
+   int (*recv_handle)(int fd, void **out);
+   int (*send_handle)(const void *ahb, int fd);
+   void (*release)(void *ahb);
+} dx_ahb_api;
+
+static atomic_uint dx_next_swapchain_id = 1;
+
+static bool
+dx_load_ahb_api(void)
+{
+   if (dx_ahb_api.init)
+      return dx_ahb_api.ok;
+   dx_ahb_api.init = true;
+   void *lib = dlopen("libandroid.so", RTLD_LAZY | RTLD_NOLOAD);
+   if (!lib)
+      lib = dlopen("libandroid.so", RTLD_LAZY);
+   if (!lib)
+      return false;
+   dx_ahb_api.recv_handle = (int (*)(int, void **))dlsym(lib, "AHardwareBuffer_recvHandleFromUnixSocket");
+   dx_ahb_api.send_handle = (int (*)(const void *, int))dlsym(lib, "AHardwareBuffer_sendHandleToUnixSocket");
+   dx_ahb_api.release = (void (*)(void *))dlsym(lib, "AHardwareBuffer_release");
+   dx_ahb_api.ok = dx_ahb_api.recv_handle && dx_ahb_api.send_handle && dx_ahb_api.release;
+   return dx_ahb_api.ok;
+}
+
+static inline bool
+dx_active(const struct loader_dri3_drawable *draw)
+{
+   return draw->dx_fd >= 0 && !draw->dx_disabled;
+}
+
+static inline void dx_w32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline void dx_w64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static inline uint32_t dx_r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+static bool
+dx_send_pkt(int fd, const void *buf, size_t len, int attach_fd)
+{
+   struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
+   struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+   union {
+      char buf[CMSG_SPACE(sizeof(int))];
+      struct cmsghdr align;
+   } ctrl;
+   if (attach_fd >= 0) {
+      memset(&ctrl, 0, sizeof(ctrl));
+      msg.msg_control = ctrl.buf;
+      msg.msg_controllen = sizeof(ctrl.buf);
+      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(cmsg), &attach_fd, sizeof(int));
+   }
+   ssize_t n;
+   do {
+      n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+   } while (n < 0 && errno == EINTR);
+   return n == (ssize_t)len;
+}
+
+static void
+dx_open(struct loader_dri3_drawable *draw)
+{
+   draw->dx_fd = -1;
+   draw->dx_created = false;
+   draw->dx_disabled = false;
+   draw->dx_needs_reset = false;
+   draw->dx_present_id = 0;
+   if (draw->type != LOADER_DRI3_DRAWABLE_WINDOW)
+      return;
+   const char *env = getenv("FREEDRENO_DISPLAYX");
+   if (!env || strcmp(env, "1") != 0)
+      return;
+   if (!dx_load_ahb_api())
+      return;
+   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+      return;
+   struct sockaddr_un addr;
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   memcpy(addr.sun_path + 1, "displayx", 8);
+   socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + 8);
+   if (connect(fd, (struct sockaddr *)&addr, len) != 0) {
+      close(fd);
+      return;
+   }
+   draw->dx_fd = fd;
+   uint32_t raw_id = atomic_fetch_add(&dx_next_swapchain_id, 1);
+   draw->dx_swapchain_id = (uint8_t)((raw_id % 255) + 1);
+}
+
+static void
+dx_teardown(struct loader_dri3_drawable *draw)
+{
+   if (draw->dx_created && draw->dx_fd >= 0) {
+      uint8_t pkt[5];
+      dx_w32(pkt, FD_DX_OP_DESTROY);
+      pkt[4] = draw->dx_swapchain_id;
+      dx_send_pkt(draw->dx_fd, pkt, sizeof(pkt), -1);
+   }
+   draw->dx_created = false;
+   draw->dx_needs_reset = false;
+}
+
+static void
+dx_disable(struct loader_dri3_drawable *draw)
+{
+   dx_teardown(draw);
+   if (draw->dx_fd >= 0) {
+      close(draw->dx_fd);
+      draw->dx_fd = -1;
+   }
+   draw->dx_disabled = true;
+}
+
+static void
+dx_release_ahb(void **ahb_ptr)
+{
+   if (*ahb_ptr) {
+      if (dx_ahb_api.release)
+         dx_ahb_api.release(*ahb_ptr);
+      *ahb_ptr = NULL;
+   }
+}
+
+static int
+dx_drain(struct loader_dri3_drawable *draw, int timeout_ms)
+{
+   if (!dx_active(draw))
+      return -1;
+   struct pollfd pfd = { .fd = draw->dx_fd, .events = POLLIN };
+   int rc;
+   do {
+      rc = poll(&pfd, 1, timeout_ms);
+   } while (rc < 0 && errno == EINTR);
+   if (rc == 0)
+      return 0;
+   if (rc < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+      dx_disable(draw);
+      return -1;
+   }
+   uint8_t buf[512];
+   ssize_t n;
+   do {
+      n = recv(draw->dx_fd, buf, sizeof(buf), MSG_DONTWAIT);
+   } while (n < 0 && errno == EINTR);
+   if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+         return 0;
+      dx_disable(draw);
+      return -1;
+   }
+   if (n < 5) {
+      dx_disable(draw);
+      return -1;
+   }
+   uint32_t op = dx_r32(buf);
+   if (op == FD_DX_OP_COMPLETE && n >= 8) {
+      uint32_t count = dx_r32(buf + 4);
+      size_t off = 8;
+      for (uint32_t c = 0; c < count && off + 13 <= (size_t)n; ++c) {
+         uint8_t sid = buf[off];
+         uint32_t idx_count = dx_r32(buf + off + 9);
+         off += 13;
+         if (off + (size_t)idx_count * 4 > (size_t)n)
+            break;
+         if (sid == draw->dx_swapchain_id) {
+            for (uint32_t j = 0; j < idx_count; ++j) {
+               uint32_t slot = dx_r32(buf + off + j * 4);
+               if (slot < LOADER_DRI3_MAX_BACK) {
+                  struct loader_dri3_buffer *b = draw->buffers[LOADER_DRI3_BACK_ID(slot)];
+                  if (b) {
+                     b->busy = false;
+                     if (b->last_swap > draw->recv_sbc)
+                        draw->recv_sbc = b->last_swap;
+                  }
+               }
+            }
+         }
+         off += (size_t)idx_count * 4;
+      }
+      return 1;
+   } else if (op == FD_DX_OP_RESET) {
+      if (buf[4] == draw->dx_swapchain_id) {
+         draw->dx_needs_reset = true;
+         for (int i = 0; i < LOADER_DRI3_MAX_BACK; ++i) {
+            struct loader_dri3_buffer *b = draw->buffers[LOADER_DRI3_BACK_ID(i)];
+            if (b)
+               b->busy = false;
+         }
+      }
+      return 1;
+   }
+   return 1;
+}
+#else
+static inline bool dx_active(const struct loader_dri3_drawable *draw) { (void)draw; return false; }
+static inline void dx_open(struct loader_dri3_drawable *draw) { draw->dx_fd = -1; }
+static inline void dx_teardown(struct loader_dri3_drawable *draw) { (void)draw; }
+static inline void dx_disable(struct loader_dri3_drawable *draw) { (void)draw; }
+static inline void dx_release_ahb(void **ahb_ptr) { *ahb_ptr = NULL; }
+static inline int dx_drain(struct loader_dri3_drawable *draw, int timeout_ms) { (void)draw; (void)timeout_ms; return -1; }
+#endif
+
 /**
  * A cached blit context.
  */
@@ -71,6 +300,103 @@ dri3_flush_present_events(struct loader_dri3_drawable *draw);
 
 static struct loader_dri3_buffer *
 dri3_find_back_alloc(struct loader_dri3_drawable *draw);
+
+static struct loader_dri3_buffer *
+dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
+                         int width, int height, int depth);
+
+static void
+dri3_set_render_buffer(struct loader_dri3_drawable *draw, int buf_id,
+                       struct loader_dri3_buffer *buffer);
+
+#if DETECT_OS_ANDROID
+static bool
+dx_ensure_swapchain(struct loader_dri3_drawable *draw)
+{
+   if (!dx_active(draw))
+      return false;
+
+   uint32_t mode = draw->swap_interval > 0 ? 2u : 1u; /* FIFO=2, MAILBOX=1 */
+   if (draw->dx_created &&
+       (draw->dx_needs_reset ||
+        draw->dx_width != (uint32_t)draw->width ||
+        draw->dx_height != (uint32_t)draw->height ||
+        draw->dx_present_mode != mode)) {
+      dx_teardown(draw);
+   }
+   if (draw->dx_created)
+      return true;
+
+   for (int i = 0; i < LOADER_DRI3_MAX_BACK; ++i) {
+      int id = LOADER_DRI3_BACK_ID(i);
+      struct loader_dri3_buffer *b = draw->buffers[id];
+      if (!b) {
+         b = dri3_alloc_render_buffer(draw, draw->back_format,
+                                      draw->width, draw->height, draw->depth);
+         if (!b || !b->dx_ahb)
+            return false;
+         dri3_set_render_buffer(draw, id, b);
+      } else if (!b->dx_ahb) {
+         return false;
+      }
+   }
+
+   uint8_t pkt[25];
+   dx_w32(pkt + 0, FD_DX_OP_CREATE);
+   pkt[4] = draw->dx_swapchain_id;
+   dx_w32(pkt + 5, (uint32_t)LOADER_DRI3_MAX_BACK);
+   dx_w32(pkt + 9, (uint32_t)draw->drawable);
+   dx_w32(pkt + 13, mode);
+   dx_w32(pkt + 17, FD_DX_VK_FORMAT_R8G8B8A8_UNORM);
+   dx_w32(pkt + 21, 0u);
+   if (!dx_send_pkt(draw->dx_fd, pkt, sizeof(pkt), -1))
+      return false;
+
+   for (int i = 0; i < LOADER_DRI3_MAX_BACK; ++i) {
+      struct loader_dri3_buffer *b = draw->buffers[LOADER_DRI3_BACK_ID(i)];
+      if (dx_ahb_api.send_handle(b->dx_ahb, draw->dx_fd) != 0)
+         return false;
+   }
+
+   draw->dx_created = true;
+   draw->dx_needs_reset = false;
+   draw->dx_width = (uint32_t)draw->width;
+   draw->dx_height = (uint32_t)draw->height;
+   draw->dx_present_mode = mode;
+   return true;
+}
+
+static bool
+dx_present_back(struct loader_dri3_drawable *draw,
+                struct loader_dri3_buffer *back,
+                int *acquire_fd)
+{
+   int slot = -1;
+   for (int i = 0; i < LOADER_DRI3_MAX_BACK; ++i) {
+      if (draw->buffers[LOADER_DRI3_BACK_ID(i)] == back) {
+         slot = i;
+         break;
+      }
+   }
+   if (slot < 0)
+      return false;
+
+   uint8_t pkt[17];
+   dx_w32(pkt + 0, FD_DX_OP_PRESENT);
+   pkt[4] = draw->dx_swapchain_id;
+   dx_w32(pkt + 5, (uint32_t)slot);
+   dx_w64(pkt + 9, ++draw->dx_present_id);
+   bool ok = dx_send_pkt(draw->dx_fd, pkt, sizeof(pkt), *acquire_fd);
+   if (*acquire_fd >= 0) {
+      close(*acquire_fd);
+      *acquire_fd = -1;
+   }
+   return ok;
+}
+#else
+static inline bool dx_ensure_swapchain(struct loader_dri3_drawable *draw) { (void)draw; return false; }
+static inline bool dx_present_back(struct loader_dri3_drawable *draw, struct loader_dri3_buffer *back, int *acquire_fd) { (void)draw; (void)back; (void)acquire_fd; return false; }
+#endif
 
 static bool
 dri3_wait_for_event_locked(struct loader_dri3_drawable *draw,
@@ -307,6 +633,11 @@ dri3_fence_await(xcb_connection_t *c, struct loader_dri3_drawable *draw,
 static void
 dri3_update_max_num_back(struct loader_dri3_drawable *draw)
 {
+   if (dx_active(draw)) {
+      draw->max_num_back = LOADER_DRI3_MAX_BACK;
+      return;
+   }
+
    switch (draw->last_present_mode) {
    case XCB_PRESENT_COMPLETE_MODE_FLIP:
    case XCB_PRESENT_COMPLETE_MODE_COPY: {
@@ -371,6 +702,7 @@ dri3_free_render_buffer(struct loader_dri3_drawable *draw,
    if (!buffer)
       return;
 
+   dx_release_ahb(&buffer->dx_ahb);
    if (buffer->own_pixmap)
       xcb_free_pixmap(draw->conn, buffer->pixmap);
    dri2_destroy_image(buffer->image);
@@ -389,6 +721,7 @@ loader_dri3_drawable_fini(struct loader_dri3_drawable *draw)
 {
    int i;
 
+   dx_disable(draw);
    driDestroyDrawable(draw->dri_drawable);
 
    for (i = 0; i < ARRAY_SIZE(draw->buffers); i++)
@@ -467,6 +800,7 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
 
    draw->swap_interval = dri_get_initial_swap_interval(draw->dri_screen_render_gpu);
 
+   dx_open(draw);
    dri3_update_max_num_back(draw);
 
    /* Create a new drawable */
@@ -746,7 +1080,12 @@ dri3_find_back(struct loader_dri3_drawable *draw, bool prefer_a_different)
 
    mtx_lock(&draw->mtx);
 
-   dri3_flush_present_events(draw);
+   if (draw->dx_created) {
+      while (dx_drain(draw, 0) > 0)
+         ;
+   } else {
+      dri3_flush_present_events(draw);
+   }
 
    if (!prefer_a_different) {
       /* Reuse current back buffer if it's idle */
@@ -803,7 +1142,9 @@ dri3_find_back(struct loader_dri3_drawable *draw, bool prefer_a_different)
           draw->buffers[LOADER_DRI3_BACK_ID(current_back_id)] &&
           !draw->buffers[LOADER_DRI3_BACK_ID(current_back_id)]->busy)
          best_id = current_back_id;
-   } while (best_id == -1 && dri3_wait_for_event_locked(draw, NULL));
+   } while (best_id == -1 &&
+            (draw->dx_created ? (dx_drain(draw, 5000) > 0)
+                              : dri3_wait_for_event_locked(draw, NULL)));
 
    if (best_id != -1)
       draw->cur_back = best_id;
@@ -1396,7 +1737,18 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
        */
       uint32_t region = 0;
 
-      if (acquire_fd >= 0 && draw->dri_drawable && draw->dri_drawable->wants_acquire_fence) {
+      if (dx_active(draw) && back->dx_ahb) {
+         while (dx_drain(draw, 0) > 0)
+            ;
+         if (!dx_ensure_swapchain(draw) || !dx_present_back(draw, back, &acquire_fd)) {
+            dx_disable(draw);
+            if (acquire_fd >= 0) {
+               close(acquire_fd);
+               acquire_fd = -1;
+            }
+            back->busy = 0;
+         }
+      } else if (acquire_fd >= 0 && draw->dri_drawable && draw->dri_drawable->wants_acquire_fence) {
          struct {
             uint8_t reqType;
             uint8_t data;
@@ -1877,6 +2229,24 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
 
       dri2_destroy_image(linear_buffer_display_gpu);
    }
+
+#if DETECT_OS_ANDROID
+   if (dx_active(draw) && num_planes == 1 && buffer_fds[0] >= 0) {
+      void *ahb_handle = NULL;
+      if (dx_ahb_api.recv_handle(buffer_fds[0], &ahb_handle) == 0 && ahb_handle) {
+         close(buffer_fds[0]);
+         buffer_fds[0] = -1;
+         buffer->dx_ahb = ahb_handle;
+         buffer->pixmap = 0;
+         buffer->own_pixmap = false;
+         buffer->width = width;
+         buffer->height = height;
+         dri3_fence_set(buffer);
+         return buffer;
+      }
+      dx_disable(draw);
+   }
+#endif
 
    pixmap = xcb_generate_id(draw->conn);
 
@@ -2400,6 +2770,7 @@ dri3_free_buffers(struct dri_drawable *driDrawable,
 
    switch (buffer_type) {
    case loader_dri3_buffer_back:
+      dx_teardown(draw);
       first_id = LOADER_DRI3_BACK_ID(0);
       n_id = LOADER_DRI3_MAX_BACK;
       draw->cur_blit_source = -1;
@@ -2445,17 +2816,19 @@ loader_dri3_get_buffers(struct dri_drawable *driDrawable,
 
    dri3_update_max_num_back(draw);
 
-   /* Free no longer needed back buffers */
-   for (buf_id = 0; buf_id < LOADER_DRI3_MAX_BACK; buf_id++) {
-      int buffer_age;
+   /* Free no longer needed back buffers (keep DisplayX+ swapchain slots intact) */
+   if (!draw->dx_created) {
+      for (buf_id = 0; buf_id < LOADER_DRI3_MAX_BACK; buf_id++) {
+         int buffer_age;
 
-      back = draw->buffers[buf_id];
-      if (!back || !back->last_swap || draw->cur_blit_source == buf_id)
-         continue;
+         back = draw->buffers[buf_id];
+         if (!back || !back->last_swap || draw->cur_blit_source == buf_id)
+            continue;
 
-      buffer_age = draw->send_sbc - back->last_swap + 1;
-      if (buffer_age > 200)
-         dri3_free_render_buffer(draw, buf_id);
+         buffer_age = draw->send_sbc - back->last_swap + 1;
+         if (buffer_age > 200)
+            dri3_free_render_buffer(draw, buf_id);
+      }
    }
 
    /* pixmaps always have front buffers.
