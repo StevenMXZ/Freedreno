@@ -6,6 +6,8 @@
  *    Rob Clark <robclark@freedesktop.org>
  */
 
+#include <time.h>
+
 #include "util/hash_table.h"
 #include "util/list.h"
 #include "util/set.h"
@@ -393,7 +395,21 @@ batch_flush(struct fd_batch *batch, bool last_batch)
 
    assert(batch->reference.count > 0);
 
-   cleanup_submit(batch);
+   if (batch->ctx->flush_prof.enabled == 1) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      uint64_t t0 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+      cleanup_submit(batch);
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      uint64_t t1 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+      batch->ctx->flush_prof.batches++;
+      batch->ctx->flush_prof.draws += batch->num_draws;
+      if (batch->restore)
+         batch->ctx->flush_prof.restore++;
+      batch->ctx->flush_prof.clean_ns += t1 >= t0 ? t1 - t0 : 0;
+   } else {
+      cleanup_submit(batch);
+   }
 }
 
 void

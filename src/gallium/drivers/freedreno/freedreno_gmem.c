@@ -6,6 +6,8 @@
  *    Rob Clark <robclark@freedesktop.org>
  */
 
+#include <time.h>
+
 #include "pipe/p_state.h"
 #include "util/format/u_format.h"
 #include "util/hash_table.h"
@@ -755,6 +757,14 @@ fd_gmem_render_tiles(struct fd_batch *batch)
 
    ctx->stats.batch_total++;
 
+   const bool prof = ctx->flush_prof.enabled == 1;
+   uint64_t t_emit0 = 0;
+   if (prof) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      t_emit0 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+   }
+
    if (batch->nondraw) {
       DBG("%p: rendering non-draw", batch);
       if (!fd_ringbuffer_empty(batch->draw)) {
@@ -763,6 +773,8 @@ fd_gmem_render_tiles(struct fd_batch *batch)
          trace_end_nondraw(&batch->trace, batch->gmem);
       }
       ctx->stats.batch_nondraw++;
+      if (prof)
+         ctx->flush_prof.nondraw++;
    } else if (sysmem) {
       trace_render_sysmem(&batch->trace, batch->gmem);
       trace_start_render_pass(&batch->trace, batch->gmem,
@@ -774,6 +786,8 @@ fd_gmem_render_tiles(struct fd_batch *batch)
       render_sysmem(batch);
       trace_end_render_pass(&batch->trace, batch->gmem);
       ctx->stats.batch_sysmem++;
+      if (prof)
+         ctx->flush_prof.sysmem++;
    } else {
       struct fd_gmem_stateobj *gmem = lookup_gmem_state(batch, false, false);
       batch->gmem_state = gmem;
@@ -795,9 +809,22 @@ fd_gmem_render_tiles(struct fd_batch *batch)
       fd_screen_unlock(ctx->screen);
 
       ctx->stats.batch_gmem++;
+      if (prof)
+         ctx->flush_prof.gmem++;
    }
 
-   flush_ring(batch);
+   if (prof) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      uint64_t t_ring0 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+      ctx->flush_prof.emit_ns += t_ring0 >= t_emit0 ? t_ring0 - t_emit0 : 0;
+      flush_ring(batch);
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      uint64_t t_ring1 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+      ctx->flush_prof.ring_ns += t_ring1 >= t_ring0 ? t_ring1 - t_ring0 : 0;
+   } else {
+      flush_ring(batch);
+   }
 
    u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
 }

@@ -6,6 +6,11 @@
  *    Rob Clark <robclark@freedesktop.org>
  */
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
 #include "freedreno_context.h"
 #include "ir3/ir3_cache.h"
 #include "util/u_upload_mgr.h"
@@ -23,11 +28,31 @@
 #include "freedreno_tracepoints.h"
 #include "util/u_trace_gallium.h"
 
+static inline bool
+fd_flush_prof_enabled(struct fd_context *ctx)
+{
+   if (__builtin_expect(ctx->flush_prof.enabled == 0, 0)) {
+      const char *env = getenv("FREEDRENO_PROFILE");
+      ctx->flush_prof.enabled = (env && strcmp(env, "1") == 0) ? 1 : -1;
+   }
+   return ctx->flush_prof.enabled == 1;
+}
+
+static uint64_t
+fd_flush_prof_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static void
 fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
                  unsigned flags) in_dt
 {
    struct fd_context *ctx = fd_context(pctx);
+   const bool prof = fd_flush_prof_enabled(ctx);
+   const uint64_t t_flush_start = prof ? fd_flush_prof_now_ns() : 0;
    struct pipe_fence_handle *fence = NULL;
    struct fd_batch *batch = fd_bc_last_batch(ctx);
 
@@ -110,7 +135,10 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
    if (!ctx->screen->reorder) {
       fd_batch_flush(batch);
    } else {
+      const uint64_t t_deps = prof ? fd_flush_prof_now_ns() : 0;
       fd_bc_add_flush_deps(ctx, batch);
+      if (prof)
+         ctx->flush_prof.deps_ns += fd_flush_prof_now_ns() - t_deps;
       if (!(flags & PIPE_FLUSH_DEFERRED))
          fd_batch_flush(batch);
    }
@@ -129,6 +157,56 @@ out:
 
    u_trace_context_process(&ctx->trace_context,
                            !!(flags & PIPE_FLUSH_END_OF_FRAME));
+
+   if (prof) {
+      const uint64_t t_end = fd_flush_prof_now_ns();
+      ctx->flush_prof.flushes++;
+      if (flags & PIPE_FLUSH_END_OF_FRAME)
+         ctx->flush_prof.frames++;
+      ctx->flush_prof.total_ns += t_end >= t_flush_start ? t_end - t_flush_start : 0;
+      if (!ctx->flush_prof.window_start_ns)
+         ctx->flush_prof.window_start_ns = t_end;
+      const uint64_t elapsed = t_end >= ctx->flush_prof.window_start_ns
+                                  ? t_end - ctx->flush_prof.window_start_ns
+                                  : 0;
+      if (elapsed >= 2000000000ULL && ctx->flush_prof.frames > 0) {
+         const double inv_f = 1.0 / (double)ctx->flush_prof.frames;
+         const double inv_ms = inv_f / 1e6;
+         fprintf(stderr,
+                 "FreedrenoFlush ctx=%p frames=%llu flushes=%llu batches=%.2f/f "
+                 "(sys=%.2f gmem=%.2f nd=%.2f res=%.2f) draws=%.1f/f "
+                 "total_ms=%.3f (deps=%.3f emit=%.3f ring=%.3f clean=%.3f)\n",
+                 ctx,
+                 (unsigned long long)ctx->flush_prof.frames,
+                 (unsigned long long)ctx->flush_prof.flushes,
+                 (double)ctx->flush_prof.batches * inv_f,
+                 (double)ctx->flush_prof.sysmem * inv_f,
+                 (double)ctx->flush_prof.gmem * inv_f,
+                 (double)ctx->flush_prof.nondraw * inv_f,
+                 (double)ctx->flush_prof.restore * inv_f,
+                 (double)ctx->flush_prof.draws * inv_f,
+                 (double)ctx->flush_prof.total_ns * inv_ms,
+                 (double)ctx->flush_prof.deps_ns * inv_ms,
+                 (double)ctx->flush_prof.emit_ns * inv_ms,
+                 (double)ctx->flush_prof.ring_ns * inv_ms,
+                 (double)ctx->flush_prof.clean_ns * inv_ms);
+         fflush(stderr);
+         ctx->flush_prof.window_start_ns = t_end;
+         ctx->flush_prof.frames = 0;
+         ctx->flush_prof.flushes = 0;
+         ctx->flush_prof.batches = 0;
+         ctx->flush_prof.sysmem = 0;
+         ctx->flush_prof.gmem = 0;
+         ctx->flush_prof.nondraw = 0;
+         ctx->flush_prof.restore = 0;
+         ctx->flush_prof.draws = 0;
+         ctx->flush_prof.total_ns = 0;
+         ctx->flush_prof.deps_ns = 0;
+         ctx->flush_prof.emit_ns = 0;
+         ctx->flush_prof.ring_ns = 0;
+         ctx->flush_prof.clean_ns = 0;
+      }
+   }
 
    if (FD_DBG(ABORT))
       assert(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);

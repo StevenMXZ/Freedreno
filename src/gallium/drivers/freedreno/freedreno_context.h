@@ -631,6 +631,25 @@ struct fd_context {
       struct ir3_shader_key *key;
 
    } last dt;
+
+   /* Optional per-context flush breakdown enabled by FREEDRENO_PROFILE=1. */
+   struct {
+      int enabled;
+      uint64_t window_start_ns;
+      uint64_t frames;
+      uint64_t flushes;
+      uint64_t batches;
+      uint64_t sysmem;
+      uint64_t gmem;
+      uint64_t nondraw;
+      uint64_t restore;
+      uint64_t draws;
+      uint64_t total_ns;
+      uint64_t deps_ns;
+      uint64_t emit_ns;
+      uint64_t ring_ns;
+      uint64_t clean_ns;
+   } flush_prof dt;
 };
 
 static inline struct fd_context *
