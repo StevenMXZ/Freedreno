@@ -37,6 +37,7 @@
 #include "util/format/u_format.h"
 #include "util/u_memory.h"
 #include "util/u_inlines.h"
+#include "util/u_debug.h"
 
 #include "state_tracker/st_context.h"
 
@@ -506,22 +507,43 @@ dri_flush(struct dri_context *ctx,
       flush_flags |= ST_FLUSH_END_OF_FRAME;
 
    /* Flush the context and throttle if needed. */
-   if (ctx->screen->throttle &&
-       drawable &&
+   if (drawable &&
        (reason == __DRI2_THROTTLE_SWAPBUFFER ||
-        reason == __DRI2_THROTTLE_FLUSHFRONT)) {
+        (ctx->screen->throttle && reason == __DRI2_THROTTLE_FLUSHFRONT))) {
+
+      static int sync_swap = -1;
+      if (__builtin_expect(sync_swap < 0, 0))
+         sync_swap = !debug_get_bool_option("FREEDRENO_NO_SYNC_SWAP", false);
 
       struct pipe_screen *screen = drawable->screen->base.screen;
       struct pipe_fence_handle *new_fence = NULL;
 
       st_context_flush(st, flush_flags, &new_fence, args.ctx ? notify_before_flush_cb : NULL, &args);
 
-      /* throttle on the previous fence */
-      if (drawable->throttle_fence) {
-         screen->fence_finish(screen, NULL, drawable->throttle_fence, OS_TIMEOUT_INFINITE);
-         screen->fence_reference(screen, &drawable->throttle_fence, NULL);
+      if (sync_swap && reason == __DRI2_THROTTLE_SWAPBUFFER) {
+         /* X++ DRI3 Present has no acquire fence, so the compositor can read
+          * the AHardwareBuffer immediately after PresentPixmap. Wait for the
+          * current swap's GPU work to complete before presenting.
+          */
+         if (new_fence) {
+            screen->fence_finish(screen, NULL, new_fence, OS_TIMEOUT_INFINITE);
+            screen->fence_reference(screen, &new_fence, NULL);
+         }
+         if (drawable->throttle_fence)
+            screen->fence_reference(screen, &drawable->throttle_fence, NULL);
+      } else {
+         /* throttle on the previous fence */
+         if (drawable->throttle_fence) {
+            screen->fence_finish(screen, NULL, drawable->throttle_fence, OS_TIMEOUT_INFINITE);
+            screen->fence_reference(screen, &drawable->throttle_fence, NULL);
+         }
+         if (ctx->screen->throttle) {
+            drawable->throttle_fence = new_fence;
+            new_fence = NULL;
+         }
       }
-      drawable->throttle_fence = new_fence;
+      if (new_fence)
+         screen->fence_reference(screen, &new_fence, NULL);
    }
    else if (flags & (__DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_CONTEXT)) {
       st_context_flush(st, flush_flags, NULL, args.ctx ? notify_before_flush_cb : NULL, &args);
