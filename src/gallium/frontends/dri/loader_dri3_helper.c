@@ -1059,6 +1059,9 @@ struct freedreno_profile_slot {
    uint64_t frames;
    uint64_t swap_cpu_ns;
    uint64_t flush_ns;
+   uint64_t glthread_finish_ns;
+   uint64_t st_flush_ns;
+   uint64_t fence_fd_ns;
    uint64_t back_wait_ns;
    uint64_t present_ns;
    uint64_t gap_sum_ns;
@@ -1146,6 +1149,11 @@ freedreno_profile_record(const struct loader_dri3_drawable *draw,
    slot->last_swap_ns = t_end;
    slot->frames++;
    slot->flush_ns += t_after_flush >= t_start ? t_after_flush - t_start : 0;
+   if (draw->dri_drawable) {
+      slot->glthread_finish_ns += draw->dri_drawable->last_glthread_finish_ns;
+      slot->st_flush_ns += draw->dri_drawable->last_st_flush_ns;
+      slot->fence_fd_ns += draw->dri_drawable->last_fence_fd_ns;
+   }
    slot->back_wait_ns += t_after_back >= t_after_flush ? t_after_back - t_after_flush : 0;
    slot->present_ns += t_after_present >= t_after_back ? t_after_present - t_after_back : 0;
    slot->swap_cpu_ns += t_end >= t_start ? t_end - t_start : 0;
@@ -1157,11 +1165,14 @@ freedreno_profile_record(const struct loader_dri3_drawable *draw,
       double inv = 1.0 / ((double) slot->frames * 1e6);
       fprintf(stderr,
               "FreedrenoProfile window=0x%x frames=%llu producer_fps=%.1f "
-              "swap_cpu_ms=%.3f flush_ms=%.3f back_wait_ms=%.3f present_ms=%.3f "
+              "swap_cpu_ms=%.3f flush_ms=%.3f (glt=%.3f st=%.3f fd=%.3f) back_wait_ms=%.3f present_ms=%.3f "
               "mode=%s interval=%d buffers=%d cap_fd=%d sync=%s\n",
               id, (unsigned long long) slot->frames, fps,
               (double) slot->swap_cpu_ns * inv,
               (double) slot->flush_ns * inv,
+              (double) slot->glthread_finish_ns * inv,
+              (double) slot->st_flush_ns * inv,
+              (double) slot->fence_fd_ns * inv,
               (double) slot->back_wait_ns * inv,
               (double) slot->present_ns * inv,
               slot->last_mode ? "COPY" : "FLIP", interval, num_back, cap_fd, sync_name);
@@ -1174,6 +1185,9 @@ freedreno_profile_record(const struct loader_dri3_drawable *draw,
       slot->frames = 0;
       slot->swap_cpu_ns = 0;
       slot->flush_ns = 0;
+      slot->glthread_finish_ns = 0;
+      slot->st_flush_ns = 0;
+      slot->fence_fd_ns = 0;
       slot->back_wait_ns = 0;
       slot->present_ns = 0;
       slot->gap_sum_ns = 0;

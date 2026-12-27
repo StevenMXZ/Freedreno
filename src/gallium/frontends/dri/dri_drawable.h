@@ -66,6 +66,9 @@ struct dri_drawable
    bool wants_acquire_fence;
    int pending_acquire_fence_fd;
    int last_swap_sync; /* 0=off, 1=fd, 2=cpu */
+   uint64_t last_glthread_finish_ns;
+   uint64_t last_st_flush_ns;
+   uint64_t last_fence_fd_ns;
 
    /**
     * Private data from the loader.  We just hold on to it and pass

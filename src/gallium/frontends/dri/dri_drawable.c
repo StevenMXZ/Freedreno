@@ -39,6 +39,9 @@
 #include "util/u_inlines.h"
 #include "util/u_debug.h"
 #include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 
 #include "state_tracker/st_context.h"
 
@@ -477,8 +480,29 @@ dri_flush(struct dri_context *ctx,
       return;
    }
 
+   static int profile_cached = -1;
+   if (__builtin_expect(profile_cached < 0, 0)) {
+      const char *env = getenv("FREEDRENO_PROFILE");
+      profile_cached = (env && strcmp(env, "1") == 0) ? 1 : 0;
+   }
+   bool profile = profile_cached == 1;
+   uint64_t t0 = 0, t1 = 0;
+
    st = ctx->st;
+   if (profile) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      t0 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+   }
    _mesa_glthread_finish(st->ctx);
+   if (profile && drawable) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      t1 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+      drawable->last_glthread_finish_ns = t1 >= t0 ? t1 - t0 : 0;
+      drawable->last_st_flush_ns = 0;
+      drawable->last_fence_fd_ns = 0;
+   }
 
    if (drawable) {
       /* prevent recursion */
@@ -533,11 +557,27 @@ dri_flush(struct dri_context *ctx,
          drawable->pending_acquire_fence_fd = -1;
       }
 
+      if (profile) {
+         struct timespec ts;
+         clock_gettime(CLOCK_MONOTONIC, &ts);
+         t0 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+      }
       st_context_flush(st, flush_flags | (export_fence_fd ? ST_FLUSH_FENCE_FD : 0),
                        &new_fence, args.ctx ? notify_before_flush_cb : NULL, &args);
+      if (profile) {
+         struct timespec ts;
+         clock_gettime(CLOCK_MONOTONIC, &ts);
+         t1 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+         drawable->last_st_flush_ns = t1 >= t0 ? t1 - t0 : 0;
+      }
 
       if (sync_swap && reason == __DRI2_THROTTLE_SWAPBUFFER) {
          int fence_fd = -1;
+         if (profile) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            t0 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+         }
          if (export_fence_fd && new_fence)
             fence_fd = screen->fence_get_fd(screen, new_fence);
          if (fence_fd >= 0) {
@@ -556,6 +596,12 @@ dri_flush(struct dri_context *ctx,
             screen->fence_reference(screen, &new_fence, NULL);
          } else {
             drawable->last_swap_sync = 0;
+         }
+         if (profile) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            t1 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            drawable->last_fence_fd_ns = t1 >= t0 ? t1 - t0 : 0;
          }
          if (drawable->throttle_fence)
             screen->fence_reference(screen, &drawable->throttle_fence, NULL);
