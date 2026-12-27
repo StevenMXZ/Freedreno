@@ -29,7 +29,7 @@
 #include "util/u_trace_gallium.h"
 
 static inline bool
-fd_flush_prof_enabled(struct fd_context *ctx)
+fd_flush_prof_enabled(struct fd_context *ctx) assert_dt
 {
    if (__builtin_expect(ctx->flush_prof.enabled == 0, 0)) {
       const char *env = getenv("FREEDRENO_PROFILE");
