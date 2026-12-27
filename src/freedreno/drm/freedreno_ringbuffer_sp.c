@@ -14,6 +14,7 @@
 #include "util/libsync.h"
 #include "util/os_file.h"
 #include "util/slab.h"
+#include "util/u_atomic.h"
 
 #include "freedreno_ringbuffer_sp.h"
 
@@ -28,6 +29,7 @@
  */
 static pthread_cond_t  flush_cnd = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t flush_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int sq_inflight;
 
 static void finalize_current_cmd(struct fd_ringbuffer *ring);
 static struct fd_ringbuffer *
@@ -248,6 +250,13 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
 }
 
 static void
+fd_submit_sp_flush_execute_async(void *job, void *gdata, int thread_index)
+{
+   fd_submit_sp_flush_execute(job, gdata, thread_index);
+   p_atomic_dec(&sq_inflight);
+}
+
+static void
 fd_submit_sp_flush_cleanup(void *job, void *gdata, int thread_index)
 {
    struct fd_submit *submit = job;
@@ -293,10 +302,12 @@ flush_deferred_submits(struct fd_device *dev)
 
    DEBUG_MSG("enqueue: %u", submit->fence);
 
-   if (fd_device_threaded_submit(submit->pipe->dev)) {
+   if (fd_device_threaded_submit(submit->pipe->dev) &&
+       !(fd_submit->out_fence->use_fence_fd && p_atomic_read(&sq_inflight) == 0)) {
+      p_atomic_inc(&sq_inflight);
       util_queue_add_job(&submit->pipe->dev->submit_queue,
                          submit, fence,
-                         fd_submit_sp_flush_execute,
+                         fd_submit_sp_flush_execute_async,
                          fd_submit_sp_flush_cleanup,
                          0);
    } else {
