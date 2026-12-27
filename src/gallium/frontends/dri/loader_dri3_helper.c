@@ -1075,7 +1075,7 @@ freedreno_profile_record(const struct loader_dri3_drawable *draw,
                          uint64_t t_end, bool is_copy)
 {
    uint32_t id = draw->drawable;
-   int num_back = draw->num_back;
+   int num_back = draw->cur_num_back;
    int interval = draw->swap_interval;
    int mode = is_copy ? 1 : 0;
 
