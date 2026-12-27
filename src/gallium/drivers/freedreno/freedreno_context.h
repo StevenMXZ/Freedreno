@@ -650,6 +650,10 @@ struct fd_context {
       uint64_t fwb_nd;
       uint64_t fwb_draw;
       uint64_t add_dep;
+      uint64_t bl_cb;
+      uint64_t bl_ct;
+      uint64_t bl_rb;
+      uint64_t bl_rt;
       uint64_t total_ns;
       uint64_t deps_ns;
       uint64_t emit_ns;

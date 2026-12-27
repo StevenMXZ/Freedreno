@@ -968,6 +968,7 @@ fd6_clear_buffer(struct pipe_context *pctx,
                  struct pipe_resource *prsc,
                  unsigned offset, unsigned size,
                  const void *clear_value, int clear_value_size)
+   assert_dt
 {
    enum pipe_format dst_fmt;
    union pipe_color_union color;
@@ -1018,6 +1019,8 @@ fd6_clear_buffer(struct pipe_context *pctx,
 
    struct fd_context *ctx = fd_context(pctx);
    struct fd_resource *rsc = fd_resource(prsc);
+   if (ctx->flush_prof.enabled == 1)
+      ctx->flush_prof.bl_cb++;
    struct fd_batch *batch = fd_bc_alloc_batch(ctx, true);
    fd_cs cs(batch->draw);
 
@@ -1184,6 +1187,8 @@ fd6_clear_texture(struct pipe_context *pctx, struct pipe_resource *prsc,
       util_format_unpack_rgba(prsc->format, color.ui, data, 1);
    }
 
+   if (ctx->flush_prof.enabled == 1)
+      ctx->flush_prof.bl_ct++;
    struct fd_batch *batch = fd_bc_alloc_batch(ctx, true);
 
    fd_screen_lock(ctx->screen);
@@ -1365,10 +1370,14 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
 
    if ((info->src.resource->target == PIPE_BUFFER) &&
        (info->dst.resource->target == PIPE_BUFFER)) {
+      if (ctx->flush_prof.enabled == 1)
+         ctx->flush_prof.bl_rb++;
       assert(src->layout.tile_mode == TILE6_LINEAR);
       assert(dst->layout.tile_mode == TILE6_LINEAR);
       emit_blit_buffer<CHIP>(ctx, cs, info);
    } else {
+      if (ctx->flush_prof.enabled == 1)
+         ctx->flush_prof.bl_rt++;
       /* I don't *think* we need to handle blits between buffer <-> !buffer */
       assert(info->src.resource->target != PIPE_BUFFER);
       assert(info->dst.resource->target != PIPE_BUFFER);
