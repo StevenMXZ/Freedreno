@@ -38,6 +38,7 @@
 #include "util/u_memory.h"
 #include "util/u_inlines.h"
 #include "util/u_debug.h"
+#include <unistd.h>
 
 #include "state_tracker/st_context.h"
 
@@ -177,6 +178,7 @@ dri_create_drawable(struct dri_screen *screen, const struct dri_config *config,
    drawable->base.flush_swapbuffers = dri_st_framebuffer_flush_swapbuffers;
 
    drawable->screen = screen;
+   drawable->pending_acquire_fence_fd = -1;
 
    p_atomic_set(&drawable->base.stamp, 1);
    drawable->base.ID = p_atomic_inc_return(&drifb_ID);
@@ -211,6 +213,10 @@ dri_destroy_drawable(struct dri_drawable *drawable)
 
    screen->base.screen->fence_reference(screen->base.screen,
          &drawable->throttle_fence, NULL);
+   if (drawable->pending_acquire_fence_fd >= 0) {
+      close(drawable->pending_acquire_fence_fd);
+      drawable->pending_acquire_fence_fd = -1;
+   }
 
    /* Notify the st manager that this drawable is no longer valid */
    st_api_destroy_drawable(&drawable->base);
@@ -517,15 +523,33 @@ dri_flush(struct dri_context *ctx,
 
       struct pipe_screen *screen = drawable->screen->base.screen;
       struct pipe_fence_handle *new_fence = NULL;
+      bool export_fence_fd = sync_swap &&
+                             reason == __DRI2_THROTTLE_SWAPBUFFER &&
+                             drawable->wants_acquire_fence &&
+                             screen->fence_get_fd != NULL;
 
-      st_context_flush(st, flush_flags, &new_fence, args.ctx ? notify_before_flush_cb : NULL, &args);
+      if (drawable->pending_acquire_fence_fd >= 0) {
+         close(drawable->pending_acquire_fence_fd);
+         drawable->pending_acquire_fence_fd = -1;
+      }
+
+      st_context_flush(st, flush_flags | (export_fence_fd ? ST_FLUSH_FENCE_FD : 0),
+                       &new_fence, args.ctx ? notify_before_flush_cb : NULL, &args);
 
       if (sync_swap && reason == __DRI2_THROTTLE_SWAPBUFFER) {
-         /* X++ DRI3 Present has no acquire fence, so the compositor can read
-          * the AHardwareBuffer immediately after PresentPixmap. Wait for the
-          * current swap's GPU work to complete before presenting.
-          */
-         if (new_fence) {
+         int fence_fd = -1;
+         if (export_fence_fd && new_fence)
+            fence_fd = screen->fence_get_fd(screen, new_fence);
+         if (fence_fd >= 0) {
+            /* Hand the sync_file fd to X++ so EGL/DisplayX/Vulkan can wait
+             * on GPU completion without blocking the CPU in SwapBuffers.
+             */
+            drawable->pending_acquire_fence_fd = fence_fd;
+            screen->fence_reference(screen, &new_fence, NULL);
+         } else if (new_fence) {
+            /* Fallback when the server does not advertise acquire-fence fd
+             * support or the driver cannot export a sync_file fd.
+             */
             screen->fence_finish(screen, NULL, new_fence, OS_TIMEOUT_INFINITE);
             screen->fence_reference(screen, &new_fence, NULL);
          }

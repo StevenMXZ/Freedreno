@@ -24,11 +24,13 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #include <string.h>
 
 #include <xcb/xcb.h>
+#include <xcb/xcbext.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
 
@@ -42,8 +44,12 @@
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "drm-uapi/drm_fourcc.h"
+#include "dri_drawable.h"
 #include "dri_screen.h"
 #include "dri_util.h"
+
+#define LUDASHI_PRESENT_CAP_ACQUIRE_FENCE_FD (1u << 16)
+#define LUDASHI_PRESENT_PIXMAP_WITH_FENCE_OPCODE 0x70
 
 /**
  * A cached blit context.
@@ -469,6 +475,18 @@ loader_dri3_drawable_init(xcb_connection_t *conn,
 
    if (!draw->dri_drawable)
       return 1;
+
+   if (draw->type == LOADER_DRI3_DRAWABLE_WINDOW) {
+      xcb_present_query_capabilities_cookie_t caps_cookie =
+         xcb_present_query_capabilities(draw->conn, draw->drawable);
+      xcb_present_query_capabilities_reply_t *caps_reply =
+         xcb_present_query_capabilities_reply(draw->conn, caps_cookie, NULL);
+      if (caps_reply) {
+         if (caps_reply->capabilities & LUDASHI_PRESENT_CAP_ACQUIRE_FENCE_FD)
+            draw->dri_drawable->wants_acquire_fence = true;
+         free(caps_reply);
+      }
+   }
 
    cookie = xcb_get_geometry(draw->conn, draw->drawable);
    reply = xcb_get_geometry_reply(draw->conn, cookie, &error);
@@ -1208,13 +1226,21 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
    uint64_t t_start = profile ? freedreno_profile_now_ns() : 0;
 
    draw->vtable->flush_drawable(draw, flush_flags);
+   int acquire_fd = -1;
+   if (draw->dri_drawable) {
+      acquire_fd = draw->dri_drawable->pending_acquire_fence_fd;
+      draw->dri_drawable->pending_acquire_fence_fd = -1;
+   }
    uint64_t t_after_flush = profile ? freedreno_profile_now_ns() : 0;
 
    back = dri3_find_back_alloc(draw);
    uint64_t t_after_back = profile ? freedreno_profile_now_ns() : 0;
    /* Could only happen when error case, like display is already closed. */
-   if (!back)
+   if (!back) {
+      if (acquire_fd >= 0)
+         close(acquire_fd);
       return ret;
+   }
 
    mtx_lock(&draw->mtx);
 
@@ -1348,27 +1374,68 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
        */
       uint32_t region = 0;
 
-      xcb_present_pixmap(draw->conn,
-                         draw->drawable,
-                         back->pixmap,
-                         (uint32_t) draw->send_sbc,
-                         0,                                    /* valid */
-                         region,                               /* update */
-                         0,                                    /* x_off */
-                         0,                                    /* y_off */
-                         None,                                 /* target_crtc */
-                         None,                                 /* wait_fence */
-                         /* The idle fence is optional in the Present protocol.
-                          * Without one the server reports the pixmap idle with
-                          * a PresentIdleNotify event only, which is what
-                          * dri3_handle_present_event() acts on anyway.
-                          */
-                         None,                                 /* idle_fence */
-                         options,
-                         target_msc,
-                         divisor,
-                         remainder, 0, NULL);
+      if (acquire_fd >= 0 && draw->dri_drawable && draw->dri_drawable->wants_acquire_fence) {
+         struct {
+            uint8_t reqType;
+            uint8_t data;
+            uint16_t length;
+            uint32_t window;
+            uint32_t pixmap;
+            uint32_t serial;
+            int16_t x_off;
+            int16_t y_off;
+            uint32_t options;
+            uint32_t wait_fence;
+            uint32_t idle_fence;
+         } req = {
+            .window = draw->drawable,
+            .pixmap = back->pixmap,
+            .serial = (uint32_t) draw->send_sbc,
+            .options = options,
+         };
+         struct iovec iov[3];
+         memset(iov, 0, sizeof(iov));
+         iov[2].iov_base = &req;
+         iov[2].iov_len = sizeof(req);
+         const xcb_protocol_request_t xcb_req = {
+            .count = 1,
+            .ext = &xcb_present_id,
+            .opcode = LUDASHI_PRESENT_PIXMAP_WITH_FENCE_OPCODE,
+            .isvoid = 1,
+         };
+         xcb_send_request_with_fds(draw->conn, 0, &iov[2], &xcb_req, 1, &acquire_fd);
+         acquire_fd = -1;
+      } else {
+         if (acquire_fd >= 0) {
+            close(acquire_fd);
+            acquire_fd = -1;
+         }
+         xcb_present_pixmap(draw->conn,
+                            draw->drawable,
+                            back->pixmap,
+                            (uint32_t) draw->send_sbc,
+                            0,                                    /* valid */
+                            region,                               /* update */
+                            0,                                    /* x_off */
+                            0,                                    /* y_off */
+                            None,                                 /* target_crtc */
+                            None,                                 /* wait_fence */
+                            /* The idle fence is optional in the Present protocol.
+                             * Without one the server reports the pixmap idle with
+                             * a PresentIdleNotify event only, which is what
+                             * dri3_handle_present_event() acts on anyway.
+                             */
+                            None,                                 /* idle_fence */
+                            options,
+                            target_msc,
+                            divisor,
+                            remainder, 0, NULL);
+      }
    } else {
+      if (acquire_fd >= 0) {
+         close(acquire_fd);
+         acquire_fd = -1;
+      }
       /* This can only be reached by double buffered GLXPbuffer. */
       assert(draw->type == LOADER_DRI3_DRAWABLE_PBUFFER);
       /* GLX does not have damage regions. */

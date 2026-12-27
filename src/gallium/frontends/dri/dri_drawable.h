@@ -63,6 +63,8 @@ struct dri_drawable
 
    struct pipe_fence_handle *throttle_fence;
    bool flushing; /* prevents recursion in dri_flush */
+   bool wants_acquire_fence;
+   int pending_acquire_fence_fd;
 
    /**
     * Private data from the loader.  We just hold on to it and pass
