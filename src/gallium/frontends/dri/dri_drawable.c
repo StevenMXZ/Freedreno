@@ -563,7 +563,7 @@ dri_flush(struct dri_context *ctx,
 
       static int sync_swap = -1;
       if (__builtin_expect(sync_swap < 0, 0))
-         sync_swap = !debug_get_bool_option("FREEDRENO_NO_SYNC_SWAP", true);
+         sync_swap = !debug_get_bool_option("FREEDRENO_NO_SYNC_SWAP", false);
 
       struct pipe_screen *screen = drawable->screen->base.screen;
       struct pipe_fence_handle *new_fence = NULL;
