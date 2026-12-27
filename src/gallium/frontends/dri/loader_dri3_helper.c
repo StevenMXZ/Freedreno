@@ -728,10 +728,9 @@ dri3_find_back(struct loader_dri3_drawable *draw, bool prefer_a_different)
 
    mtx_lock(&draw->mtx);
 
-   if (!prefer_a_different) {
-      /* Increase the likelyhood of reusing current buffer */
-      dri3_flush_present_events(draw);
+   dri3_flush_present_events(draw);
 
+   if (!prefer_a_different) {
       /* Reuse current back buffer if it's idle */
       buffer = draw->buffers[draw->cur_back];
       if (buffer && !buffer->busy) {
@@ -769,7 +768,9 @@ dri3_find_back(struct loader_dri3_drawable *draw, bool prefer_a_different)
          if (buffer) {
             if (!buffer->busy &&
                 (!prefer_a_different || id != current_back_id) &&
-                (best_id == -1 || buffer->last_swap > best_swap)) {
+                (best_id == -1 ||
+                 (prefer_a_different ? buffer->last_swap < best_swap
+                                     : buffer->last_swap > best_swap))) {
                best_id = id;
                best_swap = buffer->last_swap;
             }
@@ -781,6 +782,7 @@ dri3_find_back(struct loader_dri3_drawable *draw, bool prefer_a_different)
 
       /* Prefer re-using the same buffer over blocking */
       if (prefer_a_different && best_id == -1 &&
+          draw->buffers[LOADER_DRI3_BACK_ID(current_back_id)] &&
           !draw->buffers[LOADER_DRI3_BACK_ID(current_back_id)]->busy)
          best_id = current_back_id;
    } while (best_id == -1 && dri3_wait_for_event_locked(draw, NULL));
@@ -2177,7 +2179,10 @@ dri3_get_buffer(struct dri_drawable *driDrawable,
    if (buffer_type == loader_dri3_buffer_back) {
       draw->back_format = fourcc;
 
-      buf_id = dri3_find_back(draw, !draw->prefer_back_buffer_reuse);
+      bool rotate = !draw->prefer_back_buffer_reuse ||
+                    (draw->send_sbc > 0 && draw->cur_blit_source == -1 &&
+                     !draw->queries_buffer_age);
+      buf_id = dri3_find_back(draw, rotate);
 
       if (buf_id < 0)
          return NULL;
