@@ -561,16 +561,22 @@ dri_flush(struct dri_context *ctx,
        (reason == __DRI2_THROTTLE_SWAPBUFFER ||
         (ctx->screen->throttle && reason == __DRI2_THROTTLE_FLUSHFRONT))) {
 
-      static int sync_swap = -1;
-      if (__builtin_expect(sync_swap < 0, 0))
-         sync_swap = !debug_get_bool_option("FREEDRENO_NO_SYNC_SWAP", false);
+      static int sync_swap_mode = -1;
+      if (__builtin_expect(sync_swap_mode < 0, 0)) {
+         const char *env = getenv("FREEDRENO_NO_SYNC_SWAP");
+         if (!env || !*env)
+            sync_swap_mode = 2; /* auto: sync=fd when supported, avoid blocking fallback */
+         else
+            sync_swap_mode = debug_get_bool_option("FREEDRENO_NO_SYNC_SWAP", false) ? 0 : 1;
+      }
 
       struct pipe_screen *screen = drawable->screen->base.screen;
       struct pipe_fence_handle *new_fence = NULL;
-      bool export_fence_fd = sync_swap &&
+      bool export_fence_fd = sync_swap_mode != 0 &&
                              reason == __DRI2_THROTTLE_SWAPBUFFER &&
                              drawable->wants_acquire_fence &&
                              screen->fence_get_fd != NULL;
+      bool sync_swap = sync_swap_mode == 1 || (sync_swap_mode == 2 && export_fence_fd);
 
       if (drawable->pending_acquire_fence_fd >= 0) {
          close(drawable->pending_acquire_fence_fd);
