@@ -139,10 +139,10 @@ kgsl_pipe_get_param(struct fd_pipe *pipe, enum fd_param_id param,
       return 0;
    case FD_MAX_FREQ:
    case FD_TIMESTAMP:
+   case FD_UCHE_TRAP_BASE:
       /* Fail these explicitly rather than falling through to the default
-       * case: there is no way to convert a kgsl timestamp into a time
-       * value, so this is an unsupported feature and not an error worth
-       * logging on every call.
+       * case: KGSL does not expose these parameters, so they are unsupported
+       * features rather than errors worth logging.
        */
       return -1;
    default:

@@ -321,8 +321,10 @@ should_defer(struct fd_submit *submit)
 {
    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
 
-   /* if too many bo's, it may not be worth the CPU cost of submit merging: */
-   if (fd_submit->nr_bos > 30)
+   /* if too many bo's, it may not be worth the CPU cost of submit merging
+    * on backends that send a BO table to the kernel (msm/virtio):
+    */
+   if (!submit->pipe->dev->no_submit_bo_limit && fd_submit->nr_bos > 30)
       return false;
 
    /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k

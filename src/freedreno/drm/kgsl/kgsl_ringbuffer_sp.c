@@ -55,9 +55,11 @@ flush_submit_list(struct list_head *submit_list)
    /* Build up the table of cmds.  Unlike msm there is no separate bo table
     * to index into: kgsl submits take the gpu address directly.  The ring
     * bos are still referenced by the common flush_prep(), which is what
-    * attaches the out fence to them.
+    * attaches the out fence to them.  Keep the merged submits alive until
+    * after the submit ioctl stores out_fence->kfence, because kgsl frees
+    * uncached BOs immediately on drop after waiting on their fences.
     */
-   foreach_submit_safe (submit, submit_list) {
+   foreach_submit (submit, submit_list) {
       struct fd_ringbuffer_sp *deferred_primary =
          to_fd_ringbuffer_sp(submit->primary);
 
@@ -78,9 +80,6 @@ flush_submit_list(struct list_head *submit_list)
          DEBUG_MSG("merged %u submits", cmd_idx);
          break;
       }
-
-      list_del(&submit->node);
-      fd_submit_del(submit);
    }
 
    struct kgsl_cmd_syncpoint_fence sync_fence = {
@@ -125,6 +124,14 @@ flush_submit_list(struct list_head *submit_list)
    }
 
 out:
+   foreach_submit_safe (submit, submit_list) {
+      if (submit == last_submit(submit_list))
+         break;
+
+      list_del(&submit->node);
+      fd_submit_del(submit);
+   }
+
    if (fd_submit->in_fence_fd != -1)
       close(fd_submit->in_fence_fd);
 

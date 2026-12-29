@@ -95,8 +95,13 @@ kgsl_device_new(int fd)
 
    kgsl_probe_dma_heap(kgsl_dev);
 
-   /* async submit_queue used for softpin deferred submits */
-   util_queue_init(&dev->submit_queue, "sq", 8, 1, 0, NULL);
+   /* KGSL takes GPU addresses directly in cmdlist with no kernel BO table,
+    * so merging submits is not bounded by nr_bos.
+    */
+   dev->no_submit_bo_limit = true;
+
+   /* async submit_queue used for softpin deferred submits (kernel drawqueue is 128) */
+   util_queue_init(&dev->submit_queue, "sq", 32, 1, 0, NULL);
 
    return dev;
 }
