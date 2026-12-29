@@ -175,10 +175,25 @@ os_log_message(const char *message)
  *  - GALLIUM_HUD -> mesa.gallium.hud
  *
  */
-static char *
-os_get_android_option(const char *name)
+static struct hash_table *android_options_tbl;
+static bool android_options_tbl_exited = false;
+static simple_mtx_t android_options_tbl_mtx = SIMPLE_MTX_INITIALIZER;
+
+static void
+android_options_tbl_fini(void)
 {
-   static thread_local char os_android_option_value[PROP_VALUE_MAX];
+   simple_mtx_lock(&android_options_tbl_mtx);
+   if (android_options_tbl) {
+      _mesa_hash_table_destroy(android_options_tbl, NULL);
+      android_options_tbl = NULL;
+   }
+   android_options_tbl_exited = true;
+   simple_mtx_unlock(&android_options_tbl_mtx);
+}
+
+static const char *
+os_get_android_option_uncached(const char *name, char *value_out)
+{
    char key[PROP_NAME_MAX];
    char *p = key, *end = key + PROP_NAME_MAX;
    /* add "mesa." prefix if necessary: */
@@ -196,13 +211,59 @@ os_get_android_option(const char *name)
    /* prefixes to search sorted by preference */
    const char *prefices[] = { "debug.", "vendor.", "" };
    char full_key[PROP_NAME_MAX];
-   int len = 0;
    for (int i = 0; i < ARRAY_SIZE(prefices); i++) {
       strlcpy(full_key, prefices[i], PROP_NAME_MAX);
       strlcat(full_key, key, PROP_NAME_MAX);
-      len = __system_property_get(full_key, os_android_option_value);
-      if (len > 0)
-         return os_android_option_value;
+      if (__system_property_get(full_key, value_out) > 0)
+         return value_out;
+   }
+   return NULL;
+}
+
+static const char *
+os_get_android_option(const char *name)
+{
+   static thread_local char os_android_option_value[PROP_VALUE_MAX];
+
+   simple_mtx_lock(&android_options_tbl_mtx);
+   if (android_options_tbl_exited) {
+      simple_mtx_unlock(&android_options_tbl_mtx);
+      return os_get_android_option_uncached(name, os_android_option_value);
+   }
+
+   if (!android_options_tbl) {
+      android_options_tbl = _mesa_hash_table_create(NULL, _mesa_hash_string,
+            _mesa_key_string_equal);
+      if (!android_options_tbl) {
+         simple_mtx_unlock(&android_options_tbl_mtx);
+         return os_get_android_option_uncached(name, os_android_option_value);
+      }
+      atexit(android_options_tbl_fini);
+   }
+
+   struct hash_entry *entry = _mesa_hash_table_search(android_options_tbl, name);
+   if (entry) {
+      const char *cached = entry->data;
+      simple_mtx_unlock(&android_options_tbl_mtx);
+      return cached;
+   }
+
+   char value[PROP_VALUE_MAX];
+   const char *found = os_get_android_option_uncached(name, value);
+   const char *stored = found ? ralloc_strdup(android_options_tbl, found) : NULL;
+   if (!found || stored) {
+      char *name_dup = ralloc_strdup(android_options_tbl, name);
+      if (name_dup) {
+         _mesa_hash_table_insert(android_options_tbl, name_dup, (void *)stored);
+         simple_mtx_unlock(&android_options_tbl_mtx);
+         return stored;
+      }
+   }
+
+   simple_mtx_unlock(&android_options_tbl_mtx);
+   if (found) {
+      strlcpy(os_android_option_value, found, PROP_VALUE_MAX);
+      return os_android_option_value;
    }
    return NULL;
 }
